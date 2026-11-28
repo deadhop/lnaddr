@@ -86,7 +86,7 @@ the keys change.
 | `LNADDR_NODE_BACKEND` | Credential (`LNADDR_NODE_BACKEND_SECRET_FILE`) | Pin |
 | --- | --- | --- |
 | `lnd` | `invoice.macaroon` (binary is fine, read as hex) | `LNADDR_NODE_BACKEND_TLS_CERT_FILE=tls.cert` |
-| `cln` | a rune from `lightning-cli createrune restrictions='[["method=invoice","method=listinvoices"],["rate=60"]]'` (`listinvoices` lets the node see payments; without it, LUD-21 `verify` and `list_invoices` fail) | clnrest's `server.pem`, or `LNADDR_NODE_BACKEND_TLS_CERT_SHA256` |
+| `cln` | a rune from `lightning-cli createrune restrictions='[["method=invoice","method=listinvoices"],["rate=60"]]'` (`listinvoices` lets the node see payments; without it, LUD-21 `verify` and `list_invoices` fail; the node makes at most 30 lookups a minute, which count against `rate` with the invoices) | clnrest's `server.pem`, or `LNADDR_NODE_BACKEND_TLS_CERT_SHA256` |
 | `phoenixd` | `http-password-limited-access` from `phoenix.conf` | none (plain http on loopback) |
 | `lnbits` | the wallet's invoice/read key, not the admin key | web roots, or a pin |
 

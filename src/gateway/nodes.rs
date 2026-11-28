@@ -538,6 +538,7 @@ impl Directory {
         }
         let args = json!(proto::VerifyInvoiceParams {
             name: name.into(),
+            domain: domain.into(),
             payment_hash: payment_hash.into(),
         });
         let v: Verified = node.call(proto::VERIFY_INVOICE, args).await.map_err(|e| match e {
@@ -688,6 +689,10 @@ mod tests {
             v(true, Some("zz".into())),
             Verified {
                 pr: "lnbc1".into(),
+                ..v(false, None)
+            },
+            Verified {
+                pr: "l".repeat(5000),
                 ..v(false, None)
             },
         ] {

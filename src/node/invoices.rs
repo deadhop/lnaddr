@@ -5,7 +5,11 @@
 //! and one per settlement seen, owner-only, rewritten in full when it has
 //! grown to twice what it holds. A gateway decides how many invoices are made,
 //! so what is kept is bounded: an unpaid invoice is dropped an hour after it
-//! expired, and past [`MAX_RECORDS`] the unpaid and then the oldest go first.
+//! expired, and past [`MAX_RECORDS`] the oldest go first.
+//!
+//! Every invoice made and every payment seen gets the next number of one
+//! sequence, so a reader paging through payments with a cursor never misses
+//! one that the node learns about late.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -23,6 +27,9 @@ pub const KEEP_EXPIRED_SECS: u64 = 3600;
 pub const LATE_SECS: u64 = 300;
 /// Most invoices kept.
 pub const MAX_RECORDS: usize = 100_000;
+/// How far past [`MAX_RECORDS`] the record may grow before it is trimmed, so
+/// it is not rewritten on every invoice at the cap.
+const SLACK: usize = 1024;
 
 /// One invoice this node made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +47,11 @@ pub struct Record {
     pub settled_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preimage: Option<String>,
+    /// Its place in the sequence when it was made, and when its payment was seen.
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_seq: Option<u64>,
 }
 
 impl Record {
@@ -56,22 +68,27 @@ impl Record {
 
     /// Whether the backend may still report it paid.
     pub fn open(&self, now: u64) -> bool {
-        self.settled_at.is_none() && now <= self.expires_at + LATE_SECS
+        self.settled_at.is_none() && now <= self.expires_at.saturating_add(LATE_SECS)
     }
 
     fn kept(&self, now: u64) -> bool {
-        self.settled_at.is_some() || now <= self.expires_at + KEEP_EXPIRED_SECS
+        self.settled_at.is_some() || now <= self.expires_at.saturating_add(KEEP_EXPIRED_SECS)
     }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Line {
+    /// The last number given out, first in a rewritten file: the records that
+    /// held the highest numbers may be gone.
+    Seq(u64),
     Made(Record),
     Settled {
         payment_hash: String,
         settled_at: u64,
         preimage: String,
+        #[serde(default)]
+        seq: u64,
     },
 }
 
@@ -83,6 +100,10 @@ pub struct Ledger {
     file: Option<File>,
     /// Why the file could not be read; nothing is written over it then.
     broken: Option<String>,
+    /// The last number given out.
+    seq: u64,
+    /// Kept in memory only (`lnaddr-node check`, which may run next to the node).
+    memory_only: bool,
 }
 
 impl Ledger {
@@ -92,21 +113,27 @@ impl Ledger {
         let path = dir.join(FILE);
         let mut l = Ledger {
             path,
-            records: HashMap::new(),
-            lines: 0,
-            file: None,
-            broken: None,
+            ..Ledger::in_memory()
         };
         match crate::files::read_private(&l.path) {
             Ok(text) => {
-                for line in text.unwrap_or_default().lines() {
+                let text = text.unwrap_or_default();
+                for line in text.lines() {
+                    l.lines += 1;
                     // A line cut short by a crash is skipped.
                     if let Ok(line) = serde_json::from_str::<Line>(line) {
                         l.apply(line);
                     }
                 }
+                l.memory_only = false;
+                let before = l.records.len();
                 l.prune(now);
-                l.compact();
+                // A cut-short last line would run into the next one appended.
+                if l.records.len() < before || !text.is_empty() && !text.ends_with('\n') {
+                    l.compact();
+                } else {
+                    l.compact_if_grown();
+                }
             }
             Err(e) => {
                 tracing::error!(error = %e, "the invoice record cannot be read; invoices are not recorded");
@@ -116,19 +143,37 @@ impl Ledger {
         l
     }
 
+    /// A record that reads and writes no file.
+    pub fn in_memory() -> Ledger {
+        Ledger {
+            path: PathBuf::new(),
+            records: HashMap::new(),
+            lines: 0,
+            file: None,
+            broken: None,
+            seq: 0,
+            memory_only: true,
+        }
+    }
+
     fn apply(&mut self, line: Line) {
         match line {
+            Line::Seq(n) => self.seq = self.seq.max(n),
             Line::Made(r) => {
+                self.seq = self.seq.max(r.seq).max(r.settled_seq.unwrap_or(0));
                 self.records.insert(r.payment_hash.clone(), r);
             }
             Line::Settled {
                 payment_hash,
                 settled_at,
                 preimage,
+                seq,
             } => {
+                self.seq = self.seq.max(seq);
                 if let Some(r) = self.records.get_mut(&payment_hash) {
                     r.settled_at = Some(settled_at);
                     r.preimage = Some(preimage);
+                    r.settled_seq = Some(seq);
                 }
             }
         }
@@ -155,12 +200,14 @@ impl Ledger {
 
     /// Record an invoice just made.
     pub fn add(&mut self, r: Record, now: u64) -> Result<(), String> {
-        let line = Line::Made(r);
+        let line = Line::Made(Record { seq: self.seq + 1, ..r });
         self.write(&line)?;
         self.apply(line);
-        if self.lines > 2 * self.records.len() + 1024 || self.records.len() > MAX_RECORDS {
+        if self.records.len() > MAX_RECORDS + SLACK {
             self.prune(now);
             self.compact();
+        } else {
+            self.compact_if_grown();
         }
         Ok(())
     }
@@ -171,6 +218,7 @@ impl Ledger {
             payment_hash: payment_hash.into(),
             settled_at,
             preimage: preimage.into(),
+            seq: self.seq + 1,
         };
         self.write(&line)?;
         self.apply(line);
@@ -180,6 +228,9 @@ impl Ledger {
     fn write(&mut self, line: &Line) -> Result<(), String> {
         if let Some(e) = &self.broken {
             return Err(e.clone());
+        }
+        if self.memory_only {
+            return Ok(());
         }
         let text = serde_json::to_string(line).expect("a record always serialises") + "\n";
         let append = |slot: &mut Option<File>, path: &Path| -> std::io::Result<()> {
@@ -201,31 +252,34 @@ impl Ledger {
     fn prune(&mut self, now: u64) {
         self.records.retain(|_, r| r.kept(now));
         if self.records.len() > MAX_RECORDS {
-            // Unpaid ones go first, then the oldest.
-            let mut by_age: Vec<(bool, u64, String)> = self
-                .records
-                .values()
-                .map(|r| (r.settled_at.is_some(), r.created_at, r.payment_hash.clone()))
-                .collect();
+            // The oldest go first, so the invoice just made is always kept.
+            let mut by_age: Vec<(u64, String)> =
+                self.records.values().map(|r| (r.seq, r.payment_hash.clone())).collect();
             by_age.sort();
-            for (_, _, h) in &by_age[..by_age.len() - MAX_RECORDS] {
+            for (_, h) in &by_age[..by_age.len() - MAX_RECORDS] {
                 self.records.remove(h);
             }
+        }
+    }
+
+    fn compact_if_grown(&mut self) {
+        if self.lines > 2 * self.records.len() + 1024 {
+            self.compact();
         }
     }
 
     /// Rewrite the file with what is kept now.
     fn compact(&mut self) {
         let mut all: Vec<&Record> = self.records.values().collect();
-        all.sort_by(|a, b| (a.created_at, &a.payment_hash).cmp(&(b.created_at, &b.payment_hash)));
-        let mut text = String::new();
+        all.sort_by_key(|r| r.seq);
+        let mut text = serde_json::to_string(&Line::Seq(self.seq)).expect("a number always serialises") + "\n";
         for r in &all {
             text += &serde_json::to_string(&Line::Made((*r).clone())).expect("a record always serialises");
             text.push('\n');
         }
         self.file = None;
         match crate::files::write_private(&self.path, &text) {
-            Ok(()) => self.lines = all.len(),
+            Ok(()) => self.lines = all.len() + 1,
             Err(e) => tracing::warn!(error = %e, "could not rewrite the invoice record"),
         }
     }
@@ -248,6 +302,8 @@ mod tests {
             expires_at: created_at + 600,
             settled_at: None,
             preimage: None,
+            seq: 0,
+            settled_seq: None,
         }
     }
 
@@ -262,6 +318,12 @@ mod tests {
         r.settled_at = Some(1200);
         assert_eq!(r.state(9999), "settled");
         assert!(!r.open(1200) && r.kept(u64::MAX));
+        // An invoice that never expires does not overflow the checks.
+        let forever = Record {
+            expires_at: u64::MAX,
+            ..record("f", 0)
+        };
+        assert!(forever.open(u64::MAX) && forever.kept(u64::MAX));
     }
 
     #[test]
@@ -285,8 +347,16 @@ mod tests {
         assert_eq!(l.get("a").unwrap().comment.as_deref(), Some("thanks"));
         let b = l.get("b").unwrap();
         assert_eq!((b.settled_at, b.preimage.as_deref()), (Some(1100), Some("pre")));
-        assert_eq!(l.lines, 2, "rewritten on open");
+        assert_eq!((l.get("a").unwrap().seq, b.seq, b.settled_seq), (1, 2, Some(3)));
+        assert_eq!(l.lines, 3, "rewritten on open: the last line was cut short");
         drop(l);
+
+        // The sequence goes on after a restart, and an intact file is not rewritten.
+        let mut l = Ledger::open(dir.path(), 1100);
+        l.add(record("c", 1100), 1100).unwrap();
+        assert_eq!(l.get("c").unwrap().seq, 5);
+        drop(l);
+        assert_eq!(Ledger::open(dir.path(), 1100).lines, 4);
 
         let l = Ledger::open(dir.path(), 1600 + KEEP_EXPIRED_SECS + 1);
         assert!(l.get("a").is_none(), "unpaid and long expired");
@@ -303,15 +373,32 @@ mod tests {
         }
         assert_eq!(l.lines, 1031);
         l.add(record("b", 0), 0).unwrap();
-        assert_eq!(l.lines, 2, "rewritten");
+        assert_eq!(l.lines, 3, "rewritten");
 
-        for i in 0..MAX_RECORDS as u64 + 5 {
-            l.records.insert(format!("y{i}"), record(&format!("y{i}"), 100 + i));
+        // At the cap, the oldest go, never the invoice just made.
+        for i in 0..(MAX_RECORDS + SLACK) as u64 {
+            let r = Record {
+                seq: 10 + i,
+                settled_at: Some(1),
+                ..record(&format!("y{i}"), 0)
+            };
+            l.records.insert(r.payment_hash.clone(), r);
         }
-        l.prune(0);
+        l.seq = 10 + (MAX_RECORDS + SLACK) as u64;
+        l.add(record("new", 0), 0).unwrap();
         assert_eq!(l.records.len(), MAX_RECORDS);
-        assert!(l.get("a").is_some(), "paid ones are kept the longest");
-        assert!(l.get("b").is_none() && l.get("y5").is_none() && l.get("y6").is_some());
+        assert!(l.get("new").is_some());
+        assert!(l.get("a").is_none() && l.get("b").is_none());
+        assert_eq!(l.lines, MAX_RECORDS + 1, "rewritten once, at the trim");
+    }
+
+    #[test]
+    fn a_record_in_memory_writes_nothing() {
+        let mut l = Ledger::in_memory();
+        l.add(record("a", 0), 0).unwrap();
+        l.settle("a", 1, "p").unwrap();
+        assert_eq!(l.get("a").unwrap().settled_seq, Some(2));
+        assert_eq!((l.lines, l.broken()), (0, None));
     }
 
     #[test]

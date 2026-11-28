@@ -527,7 +527,7 @@ fn print_check(cfg: &Config, out: &mut dyn Write) {
 /// Check the configuration and that the backend makes a valid invoice.
 pub async fn check(cfg: &Config, out: &mut dyn Write) -> ExitCode {
     print_check(cfg, out);
-    let svc = Service::new(cfg.clone());
+    let svc = Service::without_record(cfg.clone());
     let probe = match cfg.addresses.iter().next() {
         Some((name, a)) => (name.clone(), a.min_sendable.div_ceil(1000) * 1000),
         None => {

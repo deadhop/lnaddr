@@ -435,7 +435,7 @@ mod tests {
             (
                 &gw,
                 "verify_invoice",
-                serde_json::json!({ "name": "alice", "payment_hash": "00".repeat(32) }),
+                serde_json::json!({ "name": "alice", "domain": "pay.example", "payment_hash": "00".repeat(32) }),
             ),
             (
                 &admin,

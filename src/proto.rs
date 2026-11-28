@@ -184,7 +184,8 @@ pub struct ListInvoicesParams {
     /// this time, in seconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<u64>,
-    /// The `next_cursor` of the previous page.
+    /// The `next_cursor` of the previous page. Settled invoices are paged in
+    /// the order the node saw them paid, so none is missed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     /// At most this many (default 100, at most 1000).
@@ -214,7 +215,8 @@ pub struct InvoiceView {
 pub struct InvoiceList {
     /// Oldest first: by when they were settled, or made.
     pub invoices: Vec<InvoiceView>,
-    /// Pass as `cursor` for the next page; none on the last one.
+    /// Pass as `cursor` to get what comes after this page; none when the page
+    /// is empty (keep the cursor you had).
     pub next_cursor: Option<String>,
     /// Why invoices are not being recorded, if they are not.
     pub record_error: Option<String>,
@@ -229,8 +231,9 @@ pub struct LookupInvoiceParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VerifyInvoiceParams {
-    /// The address the invoice was made for.
+    /// The address the invoice was made for: `name@domain`.
     pub name: String,
+    pub domain: String,
     pub payment_hash: String,
 }
 

@@ -69,7 +69,10 @@ pub struct Checked {
 
 /// The payment hash (hex) of a BOLT11 invoice, if it is one.
 pub fn payment_hash(pr: &str) -> Option<String> {
-    let inv = Bolt11Invoice::from_str(pr.trim()).ok().filter(|_| pr.len() <= 4096)?;
+    if pr.len() > 4096 {
+        return None;
+    }
+    let inv = Bolt11Invoice::from_str(pr.trim()).ok()?;
     Some(hex::encode(inv.payment_hash().to_byte_array()))
 }
 

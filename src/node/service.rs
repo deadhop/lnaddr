@@ -30,6 +30,9 @@ pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
 pub const CHECK_GAP_SECS: u64 = 2;
 /// Backend lookups at once while listing.
 const LOOKUPS_AT_ONCE: usize = 8;
+/// Backend lookups per minute, whoever asks: they share the credential's own
+/// rate limit (a Core Lightning rune's `rate`) with making invoices.
+pub const LOOKUPS_PER_MINUTE: u32 = 30;
 /// Invoices per page of `list_invoices`.
 const DEFAULT_PAGE: u32 = 100;
 const MAX_PAGE: u32 = 1000;
@@ -95,15 +98,9 @@ pub struct Service {
     /// The invoices made here, and when the backend was last asked about each.
     ledger: Mutex<Ledger>,
     checked: Mutex<std::collections::HashMap<String, u64>>,
+    lookups: RateLimiter,
     started: Instant,
     now: fn() -> u64,
-}
-
-/// `<seconds>:<payment hash>`, as `list_invoices` gives it.
-fn parse_cursor(c: &str) -> Option<(u64, String)> {
-    let (t, h) = c.split_once(':')?;
-    proto::valid_payment_hash(h).then_some(())?;
-    Some((t.parse().ok()?, h.to_string()))
 }
 
 pub(crate) fn network_name(n: Network) -> &'static str {
@@ -129,6 +126,17 @@ impl Service {
     }
 
     pub fn with_clock(cfg: Config, now: fn() -> u64) -> Self {
+        let ledger = Ledger::open(&cfg.data_dir, now());
+        Self::with_ledger(cfg, now, ledger)
+    }
+
+    /// A service that records invoices in memory only: `lnaddr-node check`
+    /// runs next to a node that may be serving from the same data directory.
+    pub fn without_record(cfg: Config) -> Self {
+        Self::with_ledger(cfg, crate::unix_now, Ledger::in_memory())
+    }
+
+    fn with_ledger(cfg: Config, now: fn() -> u64, ledger: Ledger) -> Self {
         let b = &cfg.backend;
         let backend = Backend::new(b.kind, &b.url, b.secret.clone(), b.pin.clone(), b.timeout);
         let limiter = std::sync::Arc::new(RateLimiter::new(
@@ -144,8 +152,9 @@ impl Service {
             }),
             permits: Semaphore::new(cfg.limits.concurrent as usize),
             backend,
-            ledger: Mutex::new(Ledger::open(&cfg.data_dir, now())),
+            ledger: Mutex::new(ledger),
             checked: Mutex::new(std::collections::HashMap::new()),
+            lookups: RateLimiter::new(LOOKUPS_PER_MINUTE, LOOKUPS_PER_MINUTE),
             cfg,
             made: AtomicU64::new(0),
             failed: AtomicU64::new(0),
@@ -329,6 +338,8 @@ impl Service {
             expires_at: checked.expires_at,
             settled_at: None,
             preimage: None,
+            seq: 0,
+            settled_seq: None,
         };
         if let Err(e) = lock(&self.ledger).add(record, now) {
             tracing::warn!(error = %e, "the invoice was made but not recorded");
@@ -364,22 +375,29 @@ impl Service {
             return Err(self.lookup_failure("the backend's preimage does not match the payment hash".into()));
         }
         let at = paid.at.unwrap_or(now);
-        if let Err(e) = lock(&self.ledger).settle(payment_hash, at, &paid.preimage) {
+        let mut ledger = lock(&self.ledger);
+        if let Err(e) = ledger.settle(payment_hash, at, &paid.preimage) {
             tracing::warn!(error = %e, "the payment was seen but not recorded");
         }
         tracing::info!(name = %r.name, msat = r.amount_msat, "invoice paid");
-        Ok(Record {
+        let paid = Record {
             settled_at: Some(at),
             preimage: Some(paid.preimage),
             ..r
-        })
+        };
+        Ok(ledger
+            .get(payment_hash)
+            .cloned()
+            .filter(|r| r.settled_at.is_some())
+            .unwrap_or(paid))
     }
 
-    /// Whether the backend may be asked about this invoice now; if so, the
-    /// time is taken, so callers at the same moment ask only once.
+    /// Whether the backend may be asked about this invoice now (not a moment
+    /// ago, and within the lookups a minute); if so, the time is taken, so
+    /// callers at the same moment ask only once.
     fn due(&self, payment_hash: &str, now: u64) -> bool {
         let mut checked = lock(&self.checked);
-        if checked.get(payment_hash).is_some_and(|t| now < t + CHECK_GAP_SECS) {
+        if checked.get(payment_hash).is_some_and(|t| now < t + CHECK_GAP_SECS) || !self.lookups.allow("backend", now) {
             return false;
         }
         checked.retain(|_, t| now < *t + 60);
@@ -422,8 +440,10 @@ impl Service {
             return Err(refuse(code::INVALID, "status must be settled, pending, expired or all"));
         }
         let after = match p.cursor.as_deref() {
-            None => None,
-            Some(c) => Some(parse_cursor(c).ok_or_else(|| refuse(code::INVALID, "cursor is not one this node gave"))?),
+            None => 0,
+            Some(c) => c
+                .parse::<u64>()
+                .map_err(|_| refuse(code::INVALID, "cursor is not one this node gave"))?,
         };
         let limit = p.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE) as usize;
         let now = (self.now)();
@@ -451,29 +471,23 @@ impl Service {
                 .map(|r| (*fresh.get(r.payment_hash.as_str()).unwrap_or(&r)).clone())
                 .collect()
         };
-        let key = |r: &Record| {
-            (
-                if status == "settled" {
-                    r.settled_at.unwrap_or(0)
-                } else {
-                    r.created_at
-                },
-                r.payment_hash.clone(),
-            )
+        // Settled ones in the order the node saw them paid, the rest in the
+        // order they were made: a payment seen late still comes after the cursor.
+        let settled = status == "settled";
+        let key = |r: &Record| if settled { r.settled_seq.unwrap_or(0) } else { r.seq };
+        let time = |r: &Record| {
+            if settled {
+                r.settled_at.unwrap_or(0)
+            } else {
+                r.created_at
+            }
         };
         all.retain(|r| {
-            let k = key(r);
-            (status == "all" || r.state(now) == status)
-                && p.since.is_none_or(|s| k.0 >= s)
-                && after.as_ref().is_none_or(|a| &k > a)
+            (status == "all" || r.state(now) == status) && p.since.is_none_or(|s| time(r) >= s) && key(r) > after
         });
         all.sort_by_key(key);
-        let more = all.len() > limit;
         all.truncate(limit);
-        let next_cursor = more.then(|| {
-            let (t, h) = key(all.last().expect("a page that has more is not empty"));
-            format!("{t}:{h}")
-        });
+        let next_cursor = all.last().map(|r| key(r).to_string());
         Ok(InvoiceList {
             invoices: all.iter().map(|r| Self::invoice_view(r, now)).collect(),
             next_cursor,
@@ -493,7 +507,7 @@ impl Service {
     pub async fn verify_invoice(&self, c: &Caller, p: VerifyInvoiceParams) -> Result<Verified, Refusal> {
         self.role(c)?;
         let r = self.refreshed(&p.payment_hash).await?;
-        if r.name != p.name {
+        if r.name != p.name || r.domain != p.domain {
             return Err(refuse(
                 code::NOT_FOUND,
                 "no invoice with that payment hash was made here",
@@ -773,6 +787,7 @@ pub mod tests {
     fn verify(name: &str, hash: &str) -> VerifyInvoiceParams {
         VerifyInvoiceParams {
             name: name.into(),
+            domain: "pay.example".into(),
             payment_hash: hash.into(),
         }
     }
@@ -804,9 +819,15 @@ pub mod tests {
             .await
             .unwrap();
         assert_eq!(all.invoices.len(), 3);
-        assert!(all.next_cursor.is_none() && all.record_error.is_none());
+        assert!(all.next_cursor.is_some() && all.record_error.is_none());
         assert!(svc
             .list_invoices(&admin, list(None, None, None, None))
+            .await
+            .unwrap()
+            .invoices
+            .is_empty());
+        assert!(svc
+            .list_invoices(&admin, list(Some("all"), Some(u64::MAX), None, None))
             .await
             .unwrap()
             .invoices
@@ -865,7 +886,11 @@ pub mod tests {
             .await
             .unwrap();
         assert_eq!(next.invoices.len(), 1);
-        assert!(next.next_cursor.is_none());
+        let end = svc
+            .list_invoices(&admin, list(Some("all"), None, next.next_cursor.clone(), Some(2)))
+            .await
+            .unwrap();
+        assert!(end.invoices.is_empty() && end.next_cursor.is_none());
         let mut seen: Vec<String> = page
             .invoices
             .iter()
@@ -927,6 +952,11 @@ pub mod tests {
             code_of(svc.verify_invoice(&gw, verify("bob", &hash)).await),
             code::NOT_FOUND
         );
+        let elsewhere = VerifyInvoiceParams {
+            domain: "other.example".into(),
+            ..verify("alice", &hash)
+        };
+        assert_eq!(code_of(svc.verify_invoice(&gw, elsewhere).await), code::NOT_FOUND);
         assert_eq!(
             code_of(svc.verify_invoice(&gw, verify("alice", "nope")).await),
             code::INVALID
@@ -965,6 +995,77 @@ pub mod tests {
         ] {
             assert_eq!(svc.list_invoices(&admin, bad).await.unwrap_err().code, code::INVALID);
         }
+    }
+
+    #[tokio::test]
+    async fn a_payment_seen_late_still_comes_after_the_cursor() {
+        let (svc, fake, _dir) = rig(Kind::Lnd).await;
+        let (gw, admin) = (caller(&gateway_keys()), caller(&admin_keys()));
+        let early = svc
+            .make_invoice(&gw, params("alice", 1_000))
+            .await
+            .unwrap()
+            .payment_hash;
+        let late = svc
+            .make_invoice(&gw, params("alice", 2_000))
+            .await
+            .unwrap()
+            .payment_hash;
+        // The backend says both were paid at the same time; the node sees the later one first.
+        fake.pay(&late);
+        svc.verify_invoice(&gw, verify("alice", &late)).await.unwrap();
+        let page = svc.list_invoices(&admin, list(None, None, None, None)).await.unwrap();
+        assert_eq!(page.invoices.len(), 1);
+        assert_eq!(page.invoices[0].payment_hash, late);
+        let cursor = page.next_cursor.unwrap();
+        // Nothing new: an empty page and no cursor, so the reader keeps its own.
+        let none = svc
+            .list_invoices(&admin, list(None, None, Some(cursor.clone()), None))
+            .await
+            .unwrap();
+        assert!(none.invoices.is_empty() && none.next_cursor.is_none());
+        fake.pay(&early);
+        tokio::time::sleep(Duration::from_secs(CHECK_GAP_SECS)).await;
+        let page = svc
+            .list_invoices(&admin, list(None, None, Some(cursor), None))
+            .await
+            .unwrap();
+        assert_eq!(page.invoices.len(), 1);
+        assert_eq!(page.invoices[0].payment_hash, early);
+    }
+
+    #[tokio::test]
+    async fn backend_lookups_share_one_budget_a_minute() {
+        let (svc, fake, _dir) = rig(Kind::Lnd).await;
+        let (gw, admin) = (caller(&gateway_keys()), caller(&admin_keys()));
+        let mut hashes = Vec::new();
+        for _ in 0..LOOKUPS_PER_MINUTE + 5 {
+            hashes.push(
+                svc.make_invoice(&gw, params("alice", 1_000))
+                    .await
+                    .unwrap()
+                    .payment_hash,
+            );
+        }
+        for h in &hashes {
+            fake.pay(h);
+        }
+        let calls = fake.calls.load(Ordering::SeqCst);
+        let l = svc
+            .list_invoices(&admin, list(Some("all"), None, None, None))
+            .await
+            .unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst) - calls, LOOKUPS_PER_MINUTE);
+        let settled = l.invoices.iter().filter(|i| i.state == "settled").count();
+        assert_eq!(settled, LOOKUPS_PER_MINUTE as usize);
+        // Past the budget, an invoice is answered as recorded.
+        let rest = l.invoices.iter().find(|i| i.state == "pending").unwrap();
+        assert!(
+            !svc.verify_invoice(&gw, verify("alice", &rest.payment_hash))
+                .await
+                .unwrap()
+                .settled
+        );
     }
 
     #[tokio::test]
@@ -1025,6 +1126,8 @@ pub mod tests {
             expires_at: crate::unix_now() + 600,
             settled_at: None,
             preimage: None,
+            seq: 0,
+            settled_seq: None,
         };
         // One in memory as if it had been read, and paid on the backend.
         let pr = backend_invoice(&url).await;
