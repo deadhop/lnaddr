@@ -1042,7 +1042,14 @@ async fn the_admin_pages_through_the_nodes_payments() {
         .await;
     assert!(p.body.contains("third") && !p.body.contains(">first<"), "{}", p.body);
     assert!(
-        p.body.contains("First page") && !p.body.contains("Next page"),
+        p.body.contains("First page") && !p.body.contains("Next page") && p.body.contains("Made (UTC)"),
+        "{}",
+        p.body
+    );
+    // Past the end (as after a full last page): no more.
+    let p = b.get("/nodes/0/payments?status=all&limit=2&cursor=999").await;
+    assert!(
+        p.body.contains("No more.") && p.body.contains("First page"),
         "{}",
         p.body
     );
@@ -1208,12 +1215,12 @@ async fn the_command_line_lists_and_looks_up_invoices() {
     let (code, out) = run(&env, &["node", "invoices"]).await;
     assert_eq!(code, ExitCode::SUCCESS, "{out}");
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 2, "{out}");
+    // A short page is the last: no cursor after it.
+    assert_eq!(lines.len(), 1, "{out}");
     assert!(
         lines[0].ends_with("  alice@pay.example  21 sat  settled  ok\\n\\u{202e}x"),
         "{out}"
     );
-    assert!(lines[1].starts_with("next page: --cursor "), "{out}");
     // All of them a page at a time, with N or without it.
     let (code, out) = run(&env, &["node", "invoices", "1", "--status", "all", "--limit", "1"]).await;
     assert_eq!(code, ExitCode::SUCCESS, "{out}");
@@ -1257,6 +1264,7 @@ async fn the_command_line_lists_and_looks_up_invoices() {
         (vec!["node", "invoices", "--since"], "needs a value"),
         (vec!["node", "invoices", "2"], "there is no node 2"),
         (vec!["node", "invoice", &"00".repeat(32)], "not_found"),
+        (vec!["node", "invoice", "2"], "not a payment hash"),
         (vec!["node", "invoice"], "unknown node command"),
         (vec!["node", "invoice", "1", &paid, "extra"], "unknown node command"),
     ] {

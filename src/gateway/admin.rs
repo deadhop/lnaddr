@@ -661,11 +661,12 @@ fn payments_list(i: usize, status: &str, limit: u32, cursor: Option<&str>, list:
             esc(e)
         ));
     }
+    let by_payment = invoices::by_payment(Some(status));
     let mut rows = String::new();
     for v in &list.invoices {
         rows.push_str(&format!(
             "<tr><td class=\"mono\">{}</td><td class=\"mono\">{}@{}</td><td>{} sat</td><td>{}</td><td class=\"comment\">{}</td><td class=\"mono muted\" title=\"{h}\">{}</td></tr>",
-            invoices::utc(invoices::when(v)),
+            invoices::utc(invoices::when(v, by_payment)),
             esc(&v.name),
             esc(&v.domain),
             sats(v.amount_msat),
@@ -676,10 +677,13 @@ fn payments_list(i: usize, status: &str, limit: u32, cursor: Option<&str>, list:
         ));
     }
     if rows.is_empty() {
-        rows = "<tr><td colspan=\"6\" class=\"muted\">None.</td></tr>".into();
+        // A full page can be the last: the page after it is empty.
+        let none = if cursor.is_some() { "No more." } else { "None." };
+        rows = format!("<tr><td colspan=\"6\" class=\"muted\">{none}</td></tr>");
     }
+    let time = if by_payment { "Paid (UTC)" } else { "Made (UTC)" };
     body.push_str(&format!(
-        "<div class=\"card\"><table><tr><th>Paid or made (UTC)</th><th>Address</th><th>Amount</th><th>State</th><th>Comment</th><th>Payment hash</th></tr>{rows}</table></div>"
+        "<div class=\"card\"><table><tr><th>{time}</th><th>Address</th><th>Amount</th><th>State</th><th>Comment</th><th>Payment hash</th></tr>{rows}</table></div>"
     ));
     let mut pages = Vec::new();
     if cursor.is_some() {
@@ -1096,9 +1100,15 @@ mod tests {
         );
         assert!(!page.contains("<script>") && !page.contains("<b>"), "{page}");
         assert!(page.contains("not recording invoices: &lt;disk full&gt;"), "{page}");
+        // In the All list by when it was made; in the paid list by when it was paid.
         assert!(
-            page.contains("1970-01-01 00:01:00") && page.contains("21.500 sat"),
+            page.contains("Made (UTC)") && page.contains("1970-01-01 00:00:00") && page.contains("21.500 sat"),
             "{page}"
+        );
+        let paid = payments_list(0, "settled", 1, None, &list);
+        assert!(
+            paid.contains("Paid (UTC)") && paid.contains("1970-01-01 00:01:00"),
+            "{paid}"
         );
         // A cursor that is not a number makes no link; the first page always can.
         assert!(!page.contains("Next page"), "{page}");

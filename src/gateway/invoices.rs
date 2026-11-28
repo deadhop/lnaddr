@@ -34,14 +34,20 @@ pub fn utc(secs: u64) -> String {
 /// Whether `c` could move the cursor, recolour the terminal or reorder the
 /// text around it.
 fn unsafe_char(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    c.is_control()
+        || matches!(
+            c,
+            // Bidi marks, zero-width and other invisible formatting, line and paragraph separators.
+            '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
 }
 
 /// `s` on one line, with every character that is not plain text escaped.
 pub fn one_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if unsafe_char(c) {
+        // A backslash too, so an escape in the output is always one made here.
+        if c == '\\' || unsafe_char(c) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -67,9 +73,22 @@ pub fn sats(msat: u64) -> String {
     out
 }
 
-/// When an invoice was paid, or else made.
-pub fn when(v: &InvoiceView) -> u64 {
-    v.settled_at.unwrap_or(v.created_at)
+/// The node's page size, unless asked for another, and its largest.
+pub const DEFAULT_PAGE: u32 = 100;
+pub const MAX_PAGE: u32 = 1000;
+
+/// The time a list is in the order of: when the invoice was paid in a list
+/// of paid ones (`by_payment`), or else when it was made.
+pub fn when(v: &InvoiceView, by_payment: bool) -> u64 {
+    match v.settled_at {
+        Some(t) if by_payment => t,
+        _ => v.created_at,
+    }
+}
+
+/// Whether a list of `status` is in the order invoices were paid.
+pub fn by_payment(status: Option<&str>) -> bool {
+    status.is_none_or(|s| s == "settled")
 }
 
 /// The options of `node invoices`: `--status S`, `--since UNIX`,
@@ -79,7 +98,7 @@ pub fn list_params(args: &[String]) -> Result<ListInvoicesParams, String> {
         status: None,
         since: None,
         cursor: None,
-        limit: None,
+        limit: Some(DEFAULT_PAGE),
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -99,9 +118,11 @@ pub fn list_params(args: &[String]) -> Result<ListInvoicesParams, String> {
     Ok(p)
 }
 
-/// One line per invoice, then the cursor for the next page and, if the node
-/// is not recording invoices, why.
-pub fn print_list(out: &mut dyn Write, list: &InvoiceList) {
+/// If the node is not recording invoices, why; then one line per invoice
+/// and, when the page asked for with `p` is full, the cursor for the next.
+pub fn print_list(out: &mut dyn Write, list: &InvoiceList, p: &ListInvoicesParams) {
+    let by_payment = by_payment(p.status.as_deref());
+    let page = p.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE) as usize;
     if let Some(e) = &list.record_error {
         let _ = writeln!(out, "NOT RECORDING  {}", one_line(e));
     }
@@ -109,7 +130,7 @@ pub fn print_list(out: &mut dyn Write, list: &InvoiceList) {
         let _ = writeln!(
             out,
             "{}  {}@{}  {} sat  {}  {}",
-            utc(when(v)),
+            utc(when(v, by_payment)),
             one_line(&v.name),
             one_line(&v.domain),
             sats(v.amount_msat),
@@ -117,13 +138,11 @@ pub fn print_list(out: &mut dyn Write, list: &InvoiceList) {
             one_line(v.comment.as_deref().unwrap_or(""))
         );
     }
-    match &list.next_cursor {
-        Some(c) => {
-            let _ = writeln!(out, "next page: --cursor {}", one_line(c));
-        }
-        None => {
-            let _ = writeln!(out, "no invoices");
-        }
+    if list.invoices.is_empty() {
+        let _ = writeln!(out, "no invoices");
+    }
+    if let Some(c) = list.next_cursor.as_ref().filter(|_| list.invoices.len() >= page) {
+        let _ = writeln!(out, "next page: --cursor {}", one_line(c));
     }
 }
 
@@ -186,6 +205,12 @@ mod tests {
             one_line("x\u{202e}y\u{2066}z\u{200f}"),
             "x\\u{202e}y\\u{2066}z\\u{200f}"
         );
+        assert_eq!(
+            one_line("\u{2028}\u{061c}\u{200b}\u{feff}"),
+            "\\u{2028}\\u{61c}\\u{200b}\\u{feff}"
+        );
+        // A payer's own backslash cannot pass for an escape.
+        assert_eq!(one_line("a\\nb"), "a\\\\nb");
         assert_eq!(sats(1_234_567_000), "1,234,567");
         assert_eq!(sats(1_500), "1.500");
     }
@@ -214,7 +239,7 @@ mod tests {
                 status: None,
                 since: None,
                 cursor: None,
-                limit: None
+                limit: Some(DEFAULT_PAGE)
             }
         );
         for (bad, want) in [
@@ -237,20 +262,27 @@ mod tests {
             next_cursor: Some("12".into()),
             record_error: Some("disk full".into()),
         };
-        let out = text(|o| print_list(o, &list));
+        let mut p = list_params(&["--status".into(), "all".into(), "--limit".into(), "2".into()]).unwrap();
+        let out = text(|o| print_list(o, &list, &p));
+        // Listed by when they were made, and the page is full: a cursor for the next.
         assert_eq!(
             out,
             "NOT RECORDING  disk full\n\
-2025-11-28 14:06:40  alice@pay.example  21 sat  settled  thanks\\n\\u{1b}[31mred\n\
+2025-11-28 14:05:09  alice@pay.example  21 sat  settled  thanks\\n\\u{1b}[31mred\n\
 2025-11-28 14:05:09  alice@pay.example  21 sat  pending  \n\
 next page: --cursor 12\n"
         );
+        // Paid ones by when they were paid; a short page is the last.
+        p.status = None;
+        p.limit = Some(5000);
+        let out = text(|o| print_list(o, &list, &p));
+        assert!(out.contains("14:06:40") && !out.contains("next page"), "{out}");
         let empty = InvoiceList {
             invoices: vec![],
             next_cursor: None,
             record_error: None,
         };
-        assert_eq!(text(|o| print_list(o, &empty)), "no invoices\n");
+        assert_eq!(text(|o| print_list(o, &empty, &p)), "no invoices\n");
         let one = text(|o| print_one(o, &view(Some("hi"), Some(1_764_338_800))));
         assert!(
             one.contains("state     settled\n")

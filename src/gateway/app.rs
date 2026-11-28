@@ -330,6 +330,11 @@ async fn node_command(cfg: &Config, args: &[String], out: &mut dyn Write) -> Res
         _ => (args.get(1), after(2)),
     };
     let i = node_index(cfg, n)?;
+    if let ("invoice", [hash]) = (sub, rest) {
+        if !proto::valid_payment_hash(hash) {
+            return Err(format!("{hash:?} is not a payment hash (64 lower-case hex digits)"));
+        }
+    }
     let link = admin_link(cfg, i).await?;
     let num = |s: &String| {
         s.replace([',', '_'], "")
@@ -377,7 +382,7 @@ async fn node_command(cfg: &Config, args: &[String], out: &mut dyn Write) -> Res
             Ok(p) => link
                 .call::<InvoiceList>(proto::LIST_INVOICES, json!(p))
                 .await
-                .map(|l| invoices::print_list(out, &l)),
+                .map(|l| invoices::print_list(out, &l, &p)),
             Err(e) => {
                 link.close().await;
                 return Err(e);
