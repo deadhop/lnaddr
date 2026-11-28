@@ -31,8 +31,9 @@ in. lnaddr splits the job in two:
   optionally, your node's pinned key.
 
 The node keeps a record of the invoices it made, with each payer's LUD-12 comment. A wallet can
-ask the gateway whether its invoice was paid (LUD-21 `verify`), and your own tools can list the
-payments over ContextVM with the node's admin key (`list_invoices`, `lookup_invoice`).
+ask the gateway whether its invoice was paid (LUD-21 `verify`). You see the payments in the
+gateway's admin interface or with `lnaddr-gateway node invoices`, and your own tools can list
+them over ContextVM with the node's admin key (`list_invoices`, `lookup_invoice`).
 
 ```mermaid
 flowchart LR
@@ -128,7 +129,8 @@ and a privacy audit. You manage them from the network console (`console/` in
 ## The gateway's admin interface
 
 An optional web interface on its own listener (loopback by default), with a CLI that does the
-same: nodes, addresses, invoice counts and timings, and recent failures.
+same: nodes, addresses, invoice counts and timings, recent failures, and each node's payments
+with their comments.
 
 <p align="center">
   <picture>
