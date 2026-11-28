@@ -57,4 +57,7 @@ form.inline { display: inline; }
 .login .card { padding: 26px; }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 .muted { color: var(--muted); }
+.tabs a { font: 500 12px/1 var(--mono); letter-spacing: .04em; color: var(--muted); text-decoration: none; padding-bottom: 4px; }
+.tabs a.on { color: var(--ink); border-bottom: 2px solid var(--accent); }
+td.comment { unicode-bidi: isolate; overflow-wrap: anywhere; white-space: pre-wrap; max-width: 360px; }
 code { font-family: var(--mono); font-size: 12.5px; background: var(--ground); padding: 2px 5px; border-radius: 3px; }

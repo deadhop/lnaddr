@@ -4,6 +4,7 @@ pub mod admin;
 pub mod app;
 pub mod config;
 pub mod http;
+pub mod invoices;
 pub mod mcp;
 pub mod network;
 pub mod nodes;

@@ -929,6 +929,12 @@ async fn without_an_admin_key_the_interface_is_read_only() {
     b.sign_in().await;
     let p = b.get("/nodes/0").await;
     assert!(p.body.contains("Read only") && p.body.contains("alice"), "{}", p.body);
+    let p = b.get("/nodes/0/payments").await;
+    assert!(
+        p.body.contains("Payments") && p.body.contains("Read only"),
+        "{}",
+        p.body
+    );
     let token = Browser::csrf(&format!("name=\"csrf\" value=\"{}\"", "a".repeat(64)));
     // A valid session but a made-up form token is still refused.
     assert_eq!(
@@ -964,13 +970,107 @@ async fn the_interface_explains_what_the_node_will_not_do() {
         "{}",
         p.body
     );
+    let p = b.get("/nodes/0/payments").await;
+    assert!(
+        p.body.contains("does not list this gateway&#39;s admin key") && !p.body.contains("<table>"),
+        "{}",
+        p.body
+    );
     // The node gone: the page says so, and the overview shows the failure.
     s.node.take().unwrap().until(Box::pin(async {})).await.unwrap();
     let p = b.get("/nodes/0").await;
     assert!(p.body.contains("did not answer"), "{}", p.body);
+    assert!(b.get("/nodes/0/payments").await.body.contains("did not answer"));
     let _ = s.get("/.well-known/lnurlp/alice/callback?amount=1000").await;
     let p = b.get("/").await;
     assert!(p.body.contains("dot bad") && p.body.contains("When"), "{}", p.body);
+    s.stop().await;
+}
+
+/// Ask for an invoice from `name` as a wallet would, and return its payment hash.
+async fn invoice_from(s: &Stack, name: &str, msat: u64, comment: &str) -> String {
+    let (status, inv) = s
+        .get(&format!(
+            "/.well-known/lnurlp/{name}/callback?amount={msat}&comment={}",
+            url_escape(comment)
+        ))
+        .await;
+    assert_eq!(status, 200, "{inv}");
+    crate::bolt11::payment_hash(inv["pr"].as_str().unwrap()).unwrap()
+}
+
+fn url_escape(s: &str) -> String {
+    s.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_admin_pages_through_the_nodes_payments() {
+    let s = stack().await;
+    let first = invoice_from(&s, "alice", 1_000, "first").await;
+    invoice_from(&s, "alice", 2_000, "<b>&\"</b>").await;
+    invoice_from(&s, "alice", 3_000, "third").await;
+    let mut b = Browser::new(&s);
+    assert_eq!(b.get("/nodes/0/payments").await.location.as_deref(), Some("/login"));
+    b.sign_in().await;
+    assert!(b.get("/nodes/0").await.body.contains("href=\"/nodes/0/payments\""));
+    // Paid ones by default: none yet.
+    let p = b.get("/nodes/0/payments").await;
+    assert_eq!(p.status, 200);
+    assert!(p.csp.unwrap().contains("default-src 'none'"));
+    assert!(
+        p.body.contains("class=\"on\">Paid</a>") && p.body.contains("None.") && !p.body.contains("Next page"),
+        "{}",
+        p.body
+    );
+    // Two at a time, through all three.
+    let p = b.get("/nodes/0/payments?status=all&limit=2").await;
+    assert!(p.body.contains("class=\"on\">All</a>"), "{}", p.body);
+    assert!(
+        p.body.contains("first") && p.body.contains("1 sat") && p.body.contains("pending"),
+        "{}",
+        p.body
+    );
+    assert!(
+        !p.body.contains("third") && !p.body.contains("First page"),
+        "{}",
+        p.body
+    );
+    let at = p.body.find("&amp;cursor=").expect("a next page") + 12;
+    let cursor: String = p.body[at..].chars().take_while(char::is_ascii_digit).collect();
+    let p = b
+        .get(&format!("/nodes/0/payments?status=all&limit=2&cursor={cursor}"))
+        .await;
+    assert!(p.body.contains("third") && !p.body.contains(">first<"), "{}", p.body);
+    assert!(
+        p.body.contains("First page") && !p.body.contains("Next page"),
+        "{}",
+        p.body
+    );
+    // A comment is the payer's text: shown, never run.
+    let p = b.get("/nodes/0/payments?status=all").await;
+    assert!(
+        p.body.contains("&lt;b&gt;&amp;&quot;&lt;/b&gt;") && !p.body.contains("<b>&"),
+        "{}",
+        p.body
+    );
+    // Paid, it moves to the paid list, by when the node saw it paid.
+    s.node_rig.fake.pay(&first);
+    tokio::time::sleep(Duration::from_secs(crate::node::service::CHECK_GAP_SECS)).await;
+    let p = b.get("/nodes/0/payments?status=settled").await;
+    assert!(
+        p.body.contains("first") && p.body.contains("settled") && !p.body.contains("third"),
+        "{}",
+        p.body
+    );
+    // What the page does not know is not echoed: the defaults instead.
+    let p = b.get("/nodes/0/payments?status=%22%3E&limit=x&cursor=%3Cb%3E").await;
+    assert!(
+        p.body.contains("class=\"on\">Paid</a>") && !p.body.contains("First page"),
+        "{}",
+        p.body
+    );
+    assert!(p.body.contains("status=settled&amp;limit=50"), "{}", p.body);
+    assert_eq!(b.get("/nodes/9/payments").await.status, 404);
     s.stop().await;
 }
 
@@ -1091,6 +1191,92 @@ async fn the_command_line_tests_addresses_and_manages_nodes() {
         let (code, out) = run(&env, &args).await;
         assert_eq!(code, ExitCode::FAILURE, "{args:?}");
         assert!(out.contains(want), "{args:?}: {out}");
+    }
+    s.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_line_lists_and_looks_up_invoices() {
+    let s = stack().await;
+    let env = env_for(&s);
+    let paid = invoice_from(&s, "alice", 21_000, "ok\n\u{202e}x").await;
+    let open = invoice_from(&s, "alice", 1_000, "later").await;
+    s.node_rig.fake.pay(&paid);
+    tokio::time::sleep(Duration::from_secs(crate::node::service::CHECK_GAP_SECS)).await;
+
+    // Paid ones by default, one line each, the comment's control characters escaped.
+    let (code, out) = run(&env, &["node", "invoices"]).await;
+    assert_eq!(code, ExitCode::SUCCESS, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(
+        lines[0].ends_with("  alice@pay.example  21 sat  settled  ok\\n\\u{202e}x"),
+        "{out}"
+    );
+    assert!(lines[1].starts_with("next page: --cursor "), "{out}");
+    // All of them a page at a time, with N or without it.
+    let (code, out) = run(&env, &["node", "invoices", "1", "--status", "all", "--limit", "1"]).await;
+    assert_eq!(code, ExitCode::SUCCESS, "{out}");
+    assert!(out.contains("21 sat  settled") && !out.contains("later"), "{out}");
+    let cursor = out
+        .lines()
+        .last()
+        .unwrap()
+        .trim_start_matches("next page: --cursor ")
+        .to_string();
+    let (_, out) = run(&env, &["node", "invoices", "--status", "all", "--cursor", &cursor]).await;
+    assert!(
+        out.contains("1 sat  pending  later") && !out.contains("21 sat"),
+        "{out}"
+    );
+    let (_, out) = run(&env, &["node", "invoices", "--status", "expired"]).await;
+    assert_eq!(out, "no invoices\n");
+    let (_, out) = run(&env, &["node", "invoices", "--since", "4000000000"]).await;
+    assert_eq!(out, "no invoices\n");
+
+    // One invoice by its payment hash.
+    let (code, out) = run(&env, &["node", "invoice", &paid]).await;
+    assert_eq!(code, ExitCode::SUCCESS, "{out}");
+    for want in [
+        format!("hash      {paid}"),
+        "state     settled".into(),
+        "comment   ok\\n\\u{202e}x".into(),
+        "invoice   lnbcrt".into(),
+    ] {
+        assert!(out.contains(&want), "{want}: {out}");
+    }
+    let (_, out) = run(&env, &["node", "invoice", "1", &open]).await;
+    assert!(
+        out.contains("state     pending") && out.contains("preimage  none"),
+        "{out}"
+    );
+
+    for (args, want) in [
+        (vec!["node", "invoices", "--status", "lost"], "status must be"),
+        (vec!["node", "invoices", "--limit", "many"], "not a whole number"),
+        (vec!["node", "invoices", "--since"], "needs a value"),
+        (vec!["node", "invoices", "2"], "there is no node 2"),
+        (vec!["node", "invoice", &"00".repeat(32)], "not_found"),
+        (vec!["node", "invoice"], "unknown node command"),
+        (vec!["node", "invoice", "1", &paid, "extra"], "unknown node command"),
+    ] {
+        let (code, out) = run(&env, &args).await;
+        assert_eq!(code, ExitCode::FAILURE, "{args:?}");
+        assert!(out.contains(want), "{args:?}: {out}");
+    }
+
+    // A node that does not list the gateway's admin key refuses, and the command says so.
+    let mut s = s;
+    s.node.take().unwrap().until(Box::pin(async {})).await.unwrap();
+    let mut cfg = s.node_rig.cfg.clone();
+    cfg.gateways.push(admin_keys().public_key());
+    cfg.admins.clear();
+    s.node = Some(crate::node::app::start(cfg).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for args in [&["node", "invoices"][..], &["node", "invoice", &paid]] {
+        let (code, out) = run(&env, args).await;
+        assert_eq!(code, ExitCode::FAILURE, "{args:?}");
+        assert!(out.contains("admins only (unauthorized)"), "{args:?}: {out}");
     }
     s.stop().await;
 }

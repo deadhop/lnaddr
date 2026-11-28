@@ -14,12 +14,13 @@ use tokio_util::sync::CancellationToken;
 use crate::gateway::admin::{self, Admin};
 use crate::gateway::config::{self, Config, Listen, ADMIN_KEY_FILE, KEY_FILE, TOKEN_FILE};
 use crate::gateway::http::{self, Public};
+use crate::gateway::invoices;
 use crate::gateway::network::{Network, ADMIN_LANE, GATEWAY_LANE};
 use crate::gateway::nodes::{Directory, NodeLink};
 use crate::gateway::server;
 use crate::gateway::supervise::{close, connect, dead, fall_back, or_log, relay_setup, supervise, Ident, Supervised};
 use crate::gateway::supervise::{DEAD_AT_START, RELAY_CHECK, RELAY_HEALTH_EVERY};
-use crate::proto::{self, ConfigView, Status};
+use crate::proto::{self, ConfigView, InvoiceList, InvoiceView, Status};
 
 pub struct Gateway {
     pub keys: Keys,
@@ -229,6 +230,10 @@ pub const USAGE: &str = "usage:
   lnaddr-gateway node set-address N NAME MIN_SATS MAX_SATS DESCRIPTION [COMMENT_CHARS]
   lnaddr-gateway node remove-address N NAME
   lnaddr-gateway node set-limits N PER_MINUTE PER_CALLER EXPIRY_SECS
+  lnaddr-gateway node invoices [N] [--status settled|pending|expired|all] [--since UNIX] [--limit N] [--cursor C]
+                                              admin: the invoices the node made, one per line, oldest first
+  lnaddr-gateway node invoice [N] PAYMENT_HASH
+                                              admin: one invoice, its comment and whether it was paid
   lnaddr-gateway version
 
 N is the node's number in the configuration (1 is the first; the default).
@@ -314,14 +319,24 @@ fn print_view(out: &mut dyn Write, v: &ConfigView) {
 
 async fn node_command(cfg: &Config, args: &[String], out: &mut dyn Write) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("");
-    let i = node_index(cfg, args.get(1))?;
+    let after = |n: usize| &args[n.min(args.len())..];
+    // N comes first; the invoice commands let it be left out.
+    let (n, rest) = match sub {
+        "invoices" => match args.get(1) {
+            Some(a) if !a.starts_with("--") => (Some(a), after(2)),
+            _ => (None, after(1)),
+        },
+        "invoice" if args.len() == 2 => (None, after(1)),
+        _ => (args.get(1), after(2)),
+    };
+    let i = node_index(cfg, n)?;
     let link = admin_link(cfg, i).await?;
     let num = |s: &String| {
         s.replace([',', '_'], "")
             .parse::<u64>()
             .map_err(|_| format!("{s:?} is not a whole number"))
     };
-    let outcome = match (sub, &args[2.min(args.len())..]) {
+    let outcome = match (sub, rest) {
         ("status", []) => link.call::<Status>(proto::GET_STATUS, json!({})).await.map(|st| {
             let _ = writeln!(out, "backend   {} ({})", st.backend, st.network);
             let _ = writeln!(
@@ -358,6 +373,20 @@ async fn node_command(cfg: &Config, args: &[String], out: &mut dyn Write) -> Res
                 .await
                 .map(|v| print_view(out, &v))
         }
+        ("invoices", flags) => match invoices::list_params(flags) {
+            Ok(p) => link
+                .call::<InvoiceList>(proto::LIST_INVOICES, json!(p))
+                .await
+                .map(|l| invoices::print_list(out, &l)),
+            Err(e) => {
+                link.close().await;
+                return Err(e);
+            }
+        },
+        ("invoice", [hash]) => link
+            .call::<InvoiceView>(proto::LOOKUP_INVOICE, json!({ "payment_hash": hash }))
+            .await
+            .map(|v| invoices::print_one(out, &v)),
         _ => {
             link.close().await;
             return Err(format!("unknown node command\n\n{USAGE}"));

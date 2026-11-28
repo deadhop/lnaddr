@@ -218,4 +218,7 @@ lnaddr-gateway admin-pubkey       # on the gateway: prints npub1admin…
 # on the node: LNADDR_NODE_ADMINS=npub1admin… LNADDR_NODE_REMOTE=on
 ```
 
-Without that, the web interface is read only. Commands and pages: admin.md.
+Without that, the web interface is read only. With the admin key listed (remote settings not
+needed), the node's payments and their comments show on each node's *Payments* page and with
+`lnaddr-gateway node invoices [N] [--status settled|pending|expired|all]` and
+`lnaddr-gateway node invoice [N] PAYMENT_HASH`. Commands and pages: admin.md.

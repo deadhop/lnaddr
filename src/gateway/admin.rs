@@ -22,6 +22,7 @@ use serde_json::json;
 
 use crate::cvm::CallError;
 use crate::gateway::config::Config;
+use crate::gateway::invoices::{self, sats};
 use crate::gateway::network::{Network, ADMIN_LANE};
 use crate::gateway::nodes::{Directory, NodeLink};
 use crate::gateway::server::Peer;
@@ -99,22 +100,6 @@ fn short(npub: &str) -> String {
     } else {
         npub.to_string()
     }
-}
-
-fn sats(msat: u64) -> String {
-    let s = msat / 1000;
-    let digits = s.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    if !msat.is_multiple_of(1000) {
-        out.push_str(&format!(".{:03}", msat % 1000));
-    }
-    out
 }
 
 fn ago(secs: Option<u64>) -> String {
@@ -224,6 +209,27 @@ pub struct LimitsForm {
     per_caller_per_minute: String,
     invoice_expiry_secs: String,
 }
+
+#[derive(Deserialize, Default)]
+pub struct PaymentsQuery {
+    status: Option<String>,
+    cursor: Option<String>,
+    limit: Option<String>,
+}
+
+/// The states the payments page filters by, and what it calls them.
+const STATES: [(&str, &str); 4] = [
+    ("settled", "Paid"),
+    ("pending", "Pending"),
+    ("expired", "Expired"),
+    ("all", "All"),
+];
+/// Invoices on one page of payments, unless the address asks for another number.
+const PAGE: u32 = 50;
+const MAX_PAGE: u32 = 200;
+
+/// The read-only note for a gateway with no admin key.
+const NO_ADMIN_KEY: &str = "<div class=\"card dashed\"><p>Read only: this gateway has no admin key. Run <code>lnaddr-gateway admin-pubkey</code>, add the key it prints to the node's <code>admins</code>, and restart the gateway.</p></div>";
 
 #[derive(Deserialize, Default)]
 pub struct NodeQuery {
@@ -422,16 +428,17 @@ impl Admin {
             h.relays_connected,
             h.addresses
         );
+        body.push_str(&format!(
+            "<p class=\"row\"><a href=\"/nodes/{i}/payments\">Payments: the invoices this node made</a></p>"
+        ));
         if let Some((kind, text)) = message {
             body.push_str(&format!("<div class=\"note {kind}\">{}</div>", esc(&text)));
         } else if q.saved.is_some() {
             body.push_str("<div class=\"note ok\">Saved on the node.</div>");
         }
         let Some(links) = &self.links else {
-            body.push_str(&format!(
-                "<div class=\"card dashed\"><p>Read only: this gateway has no admin key. Run <code>lnaddr-gateway admin-pubkey</code>, add the key it prints to the node's <code>admins</code>, and restart the gateway.</p></div>{}",
-                self.address_table(n.addresses(), None, i)
-            ));
+            body.push_str(NO_ADMIN_KEY);
+            body.push_str(&self.address_table(n.addresses(), None, i));
             return html(StatusCode::OK, layout("Node", Some(("/nodes", csrf)), &body));
         };
         let link = &links[i];
@@ -469,21 +476,75 @@ impl Admin {
                 }
             }
             (Err(e), _) | (_, Err(e)) => {
-                let why = match &e {
-                    CallError::Refused { code, .. } if code == proto::code::UNAUTHORIZED => format!(
-                        "The node does not list this gateway's admin key. Add {} to the node's admins.",
-                        self.admin_npub.clone().unwrap_or_default()
-                    ),
-                    other => format!("The node did not answer: {other}"),
-                };
-                body.push_str(&format!(
-                    "<div class=\"note bad\">{}</div>{}",
-                    esc(&why),
-                    self.address_table(n.addresses(), None, i)
-                ));
+                body.push_str(&self.refusal(&e));
+                body.push_str(&self.address_table(n.addresses(), None, i));
             }
         }
         html(StatusCode::OK, layout("Node", Some(("/nodes", csrf)), &body))
+    }
+
+    /// Why a call to the node failed, as a note.
+    fn refusal(&self, e: &CallError) -> String {
+        let why = match e {
+            CallError::Refused { code, .. } if code == proto::code::UNAUTHORIZED => format!(
+                "The node does not list this gateway's admin key. Add {} to the node's admins.",
+                self.admin_npub.clone().unwrap_or_default()
+            ),
+            other => format!("The node did not answer: {other}"),
+        };
+        format!("<div class=\"note bad\">{}</div>", esc(&why))
+    }
+
+    /// The invoices node `i` made, a page at a time, oldest first. Read only.
+    async fn payments_page(&self, i: usize, csrf: &str, q: &PaymentsQuery) -> Response {
+        let Some(n) = self.dir.nodes.get(i) else {
+            return html(
+                StatusCode::NOT_FOUND,
+                layout("Not found", Some(("/", csrf)), "<h1>No such node.</h1>"),
+            );
+        };
+        // Only values this page knows go back into its links.
+        let status = STATES
+            .iter()
+            .map(|(s, _)| *s)
+            .find(|s| q.status.as_deref() == Some(*s))
+            .unwrap_or("settled");
+        let limit = q
+            .limit
+            .as_deref()
+            .and_then(|l| l.parse::<u32>().ok())
+            .unwrap_or(PAGE)
+            .clamp(1, MAX_PAGE);
+        let cursor = q.cursor.clone().filter(|c| is_cursor(c));
+        let tabs: String = STATES
+            .iter()
+            .map(|(s, label)| {
+                let class = if *s == status { " class=\"on\"" } else { "" };
+                format!("<a href=\"{}\"{class}>{label}</a>", payments_href(i, s, limit, None))
+            })
+            .collect();
+        let mut body = format!(
+            "<h1>Payments</h1><p class=\"lead\">Invoices <span class=\"mono\">{}</span> made, oldest first, as the node recorded them. <a href=\"/nodes/{i}\">Back to the node</a></p><p class=\"row tabs\">{tabs}</p>",
+            esc(&short(&n.health().await.npub))
+        );
+        let Some(link) = self.links.as_ref().map(|l| &l[i]) else {
+            body.push_str(NO_ADMIN_KEY);
+            return html(StatusCode::OK, layout("Payments", Some(("/nodes", csrf)), &body));
+        };
+        let params = proto::ListInvoicesParams {
+            status: Some(status.into()),
+            since: None,
+            cursor: cursor.clone(),
+            limit: Some(limit),
+        };
+        match link
+            .call::<proto::InvoiceList>(proto::LIST_INVOICES, json!(params))
+            .await
+        {
+            Ok(list) => body.push_str(&payments_list(i, status, limit, cursor.as_deref(), &list)),
+            Err(e) => body.push_str(&self.refusal(&e)),
+        }
+        html(StatusCode::OK, layout("Payments", Some(("/nodes", csrf)), &body))
     }
 
     fn address_table(&self, addrs: Vec<proto::AddressInfo>, csrf: Option<&str>, i: usize) -> String {
@@ -578,6 +639,69 @@ fn limits_form(i: usize, csrf: &str, v: &ConfigView) -> String {
 <div><button>Save limits</button></div></form></div>",
         v.limits.invoices_per_minute, v.limits.per_caller_per_minute, v.limits.invoice_expiry_secs
     )
+}
+
+/// A link to a page of node `i`'s payments, escaped for an attribute.
+fn payments_href(i: usize, status: &str, limit: u32, cursor: Option<&str>) -> String {
+    let mut h = format!("/nodes/{i}/payments?status={status}&limit={limit}");
+    if let Some(c) = cursor {
+        h.push_str(&format!("&cursor={c}"));
+    }
+    esc(&h)
+}
+
+/// One page of invoices, and the links to the first and the next page.
+/// Everything in `list` is the node's, and a comment is the payer's: all of
+/// it is escaped, and a cursor goes into a link only if it is a number.
+fn payments_list(i: usize, status: &str, limit: u32, cursor: Option<&str>, list: &proto::InvoiceList) -> String {
+    let mut body = String::new();
+    if let Some(e) = &list.record_error {
+        body.push_str(&format!(
+            "<div class=\"note bad\">The node is not recording invoices: {}</div>",
+            esc(e)
+        ));
+    }
+    let mut rows = String::new();
+    for v in &list.invoices {
+        rows.push_str(&format!(
+            "<tr><td class=\"mono\">{}</td><td class=\"mono\">{}@{}</td><td>{} sat</td><td>{}</td><td class=\"comment\">{}</td><td class=\"mono muted\" title=\"{h}\">{}</td></tr>",
+            invoices::utc(invoices::when(v)),
+            esc(&v.name),
+            esc(&v.domain),
+            sats(v.amount_msat),
+            esc(&v.state),
+            esc(v.comment.as_deref().unwrap_or("")),
+            esc(&short(&v.payment_hash)),
+            h = esc(&v.payment_hash)
+        ));
+    }
+    if rows.is_empty() {
+        rows = "<tr><td colspan=\"6\" class=\"muted\">None.</td></tr>".into();
+    }
+    body.push_str(&format!(
+        "<div class=\"card\"><table><tr><th>Paid or made (UTC)</th><th>Address</th><th>Amount</th><th>State</th><th>Comment</th><th>Payment hash</th></tr>{rows}</table></div>"
+    ));
+    let mut pages = Vec::new();
+    if cursor.is_some() {
+        pages.push(format!(
+            "<a href=\"{}\">First page</a>",
+            payments_href(i, status, limit, None)
+        ));
+    }
+    let full = list.invoices.len() == limit as usize;
+    if let Some(c) = list.next_cursor.as_deref().filter(|c| full && is_cursor(c)) {
+        pages.push(format!(
+            "<a href=\"{}\">Next page</a>",
+            payments_href(i, status, limit, Some(c))
+        ));
+    }
+    body.push_str(&format!("<p class=\"row\">{}</p>", pages.join(" ")));
+    body
+}
+
+/// Whether `c` is a cursor as nodes make them: a sequence number.
+fn is_cursor(c: &str) -> bool {
+    !c.is_empty() && c.len() <= 20 && c.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn number(field: &str, s: &str) -> Result<u64, String> {
@@ -718,6 +842,18 @@ async fn get_node(State(a): St, Path(i): Path<usize>, Query(q): Query<NodeQuery>
     a.node_page(i, &csrf, &q, None).await
 }
 
+async fn get_payments(
+    State(a): St,
+    Path(i): Path<usize>,
+    Query(q): Query<PaymentsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(csrf) = a.session(&headers) else {
+        return redirect("/login");
+    };
+    a.payments_page(i, &csrf, &q).await
+}
+
 async fn finish(a: &Admin, i: usize, csrf: &str, outcome: Result<(), String>) -> Response {
     match outcome {
         Ok(()) => redirect(&format!("/nodes/{i}?saved=1")),
@@ -793,6 +929,7 @@ pub fn router(a: Arc<Admin>) -> Router {
         .route("/login", get(get_login).post(post_login))
         .route("/logout", post(post_logout))
         .route("/nodes/{i}", get(get_node))
+        .route("/nodes/{i}/payments", get(get_payments))
         .route("/nodes/{i}/address", post(post_address))
         .route("/nodes/{i}/remove", post(post_remove))
         .route("/nodes/{i}/limits", post(post_limits))
@@ -930,6 +1067,59 @@ mod tests {
             "__Host-lnaddr_session=; HttpOnly; SameSite=Strict; Path=/; Secure; Max-Age=0"
         );
         assert!(a.session(&h).is_none());
+    }
+
+    #[test]
+    fn a_page_of_payments_escapes_the_nodes_text_and_links_only_numbers() {
+        let v = |comment: &str| proto::InvoiceView {
+            payment_hash: "ab".repeat(32),
+            name: "alice".into(),
+            domain: "pay.example".into(),
+            amount_msat: 21_500,
+            comment: Some(comment.into()),
+            pr: "lnbcrt1".into(),
+            state: "settled".into(),
+            created_at: 0,
+            expires_at: 600,
+            settled_at: Some(60),
+            preimage: None,
+        };
+        let list = proto::InvoiceList {
+            invoices: vec![v("<script>x</script> & \"q\"")],
+            next_cursor: Some("1\"><b>".into()),
+            record_error: Some("<disk full>".into()),
+        };
+        let page = payments_list(0, "all", 1, Some("5"), &list);
+        assert!(
+            page.contains("&lt;script&gt;x&lt;/script&gt; &amp; &quot;q&quot;"),
+            "{page}"
+        );
+        assert!(!page.contains("<script>") && !page.contains("<b>"), "{page}");
+        assert!(page.contains("not recording invoices: &lt;disk full&gt;"), "{page}");
+        assert!(
+            page.contains("1970-01-01 00:01:00") && page.contains("21.500 sat"),
+            "{page}"
+        );
+        // A cursor that is not a number makes no link; the first page always can.
+        assert!(!page.contains("Next page"), "{page}");
+        assert!(
+            page.contains("<a href=\"/nodes/0/payments?status=all&amp;limit=1\">First page</a>"),
+            "{page}"
+        );
+        let list = proto::InvoiceList {
+            next_cursor: Some("9".into()),
+            record_error: None,
+            ..list
+        };
+        let page = payments_list(0, "all", 1, None, &list);
+        assert!(
+            page.contains("payments?status=all&amp;limit=1&amp;cursor=9\">Next page</a>")
+                && !page.contains("First page"),
+            "{page}"
+        );
+        // A short page is the last one.
+        assert!(!payments_list(0, "all", 2, None, &list).contains("Next page"));
+        assert!(is_cursor("123") && !is_cursor("") && !is_cursor("1a") && !is_cursor(&"1".repeat(21)));
     }
 
     #[tokio::test]
