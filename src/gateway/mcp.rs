@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{Extensions, Implementation, ServerCapabilities, ServerInfo};
+use rmcp::model::{Extensions, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
 
@@ -136,7 +136,7 @@ impl ServerHandler for GatewayServer {
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
         // Every tool is for admins: refused before it runs, whatever it checks itself.
         self.net.admin(&caller_from(&context.extensions)).map_err(rpc_error)?;
         self.router.call(ToolCallContext::new(self, request, context)).await
@@ -149,16 +149,14 @@ impl ServerHandler for GatewayServer {
     ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
         self.net.admin(&caller_from(&context.extensions)).map_err(rpc_error)?;
         tool_page(self.router.list_all(), request.and_then(|r| r.cursor).as_deref()).map(|(tools, next_cursor)| {
-            rmcp::model::ListToolsResult {
-                tools,
-                meta: None,
-                next_cursor,
-            }
+            let mut page = rmcp::model::ListToolsResult::with_all_items(tools);
+            page.next_cursor = next_cursor;
+            page
         })
     }
 
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("deadhop-lnaddr-gateway", env!("CARGO_PKG_VERSION")))
             .with_instructions("The network of a Lightning address gateway, for its admins.")
     }

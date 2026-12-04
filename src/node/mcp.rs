@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{ErrorCode, Extensions, Implementation, ServerCapabilities, ServerInfo};
+use rmcp::model::{ErrorCode, Extensions, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
 use serde_json::json;
@@ -277,7 +277,7 @@ impl ServerHandler for NodeServer {
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
         // A gateway is refused before any admin tool runs, whatever the tool
         // itself checks.
         if !GATEWAY_TOOLS.contains(&request.name.as_ref()) {
@@ -299,16 +299,14 @@ impl ServerHandler for NodeServer {
             .filter(|t| role == Role::Admin || GATEWAY_TOOLS.contains(&t.name.as_ref()))
             .collect();
         tool_page(tools, request.and_then(|r| r.cursor).as_deref()).map(|(tools, next_cursor)| {
-            rmcp::model::ListToolsResult {
-                tools,
-                meta: None,
-                next_cursor,
-            }
+            let mut page = rmcp::model::ListToolsResult::with_all_items(tools);
+            page.next_cursor = next_cursor;
+            page
         })
     }
 
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("deadhop-lnaddr-node", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "Lightning invoices for Lightning addresses, for the gateways and admins this node lets in.",

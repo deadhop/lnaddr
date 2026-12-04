@@ -37,20 +37,17 @@ the same on every pull request; run it before you push.
 
 ## Shared crates from deadhop/server
 
-`deadhop-tlspin`, `deadhop-cvm`, `deadhop-net`, `deadhop-common` and `deadhop-netengine`, and a
-patched `rmcp` (`[patch.crates-io]`), come from https://github.com/deadhop/server by git
+`deadhop-tlspin`, `deadhop-cvm`, `deadhop-net`, `deadhop-common` and `deadhop-netengine` come from https://github.com/deadhop/server by git
 (`branch = "main"`), pinned by `Cargo.lock`.
 
 ```sh
-just update-server-crates   # cargo update -p deadhop-tlspin -p deadhop-cvm -p deadhop-net -p deadhop-common -p deadhop-netengine -p rmcp
+just update-server-crates   # cargo update -p deadhop-tlspin -p deadhop-cvm -p deadhop-net -p deadhop-common -p deadhop-netengine
 just check
 ```
 
 - A change those crates need goes to deadhop/server first. Once it is merged there, run
   `just update-server-crates` here, adapt, and open the lnaddr pull request.
-- Keep the `[patch.crates-io] rmcp` entry: `[patch]` does not pass down from a dependency, so
-  every crate that links rmcp repeats it.
-- Never commit a `Cargo.lock` whose `deadhop-*` or `rmcp` entries lack a
+- Never commit a `Cargo.lock` whose `deadhop-*` entries lack a
   `source = "git+https://github.com/deadhop/server…"` line (for example after building against
   a local path override): CI's `--locked` build fails on it.
 - The repository must build from its own clone: no path dependencies that reach outside it. To
