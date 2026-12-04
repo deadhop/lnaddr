@@ -6,4 +6,4 @@ check:
 
 # Move the shared crates (and the patched rmcp) to the newest commit of deadhop/server's main
 update-server-crates:
-    cargo update -p deadhop-tlspin -p deadhop-cvm -p deadhop-net -p deadhop-common -p deadhop-netengine -p rmcp
+    cargo update -p deadhop-tlspin -p deadhop-cvm -p deadhop-net -p deadhop-common -p deadhop-netengine

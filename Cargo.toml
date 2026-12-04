@@ -1,6 +1,6 @@
 [package]
 name = "deadhop-lnaddr"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Lightning addresses (LUD-16) for a node behind NAT: a public gateway asks the node for invoices over ContextVM"
@@ -26,7 +26,7 @@ deadhop-netengine = { git = "https://github.com/deadhop/server", branch = "main"
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "form", "json"] }
 base64 = "0.22"
-contextvm-sdk = "0.2.2"
+contextvm-sdk = "0.3.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 hyper = { version = "1", features = ["server", "http1"] }
@@ -34,7 +34,7 @@ hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service", "
 lightning-invoice = "0.33"
 nostr-sdk = "0.44"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form"] }
-rmcp = { version = "1.8", features = ["server", "client", "macros", "transport-worker"] }
+rmcp = { version = "3.12", features = ["server", "client", "macros", "transport-worker"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -62,9 +62,3 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
-
-# rmcp 1.8.0 with the response-task reaping fix backported from rmcp 3.x
-# (deadhop/server SECURITY.md, finding #46), from deadhop/server's vendor/rmcp. [patch] does not
-# pass down from a dependency, so every crate that links rmcp repeats it. Drop when contextvm-sdk moves to rmcp 3.x.
-[patch.crates-io]
-rmcp = { git = "https://github.com/deadhop/server", branch = "main" }
