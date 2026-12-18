@@ -18,6 +18,7 @@ PUBLIC = set(
         "client-rs",
         "deadhop-payments-startos",
         "deadhop-lnaddr-startos",
+        "deadhop-relay-startos",
         "js",
         "lnaddr",
         "qc",
