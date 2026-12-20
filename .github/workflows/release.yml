@@ -3,10 +3,11 @@
 # Dockerfile's `node` and `gateway` targets) on native amd64 and arm64 runners,
 # publishes one multi-arch image each to ghcr.io/deadhop/lnaddr-node and
 # ghcr.io/deadhop/lnaddr-gateway tagged X.Y.Z (and X.Y, unless it is a
-# pre-release), and creates the GitHub Release. The release body ends with the
-# node image pinned by digest (`image: …`); the Umbrel and StartOS packages read
-# that line to follow the release. The gateway's pin is the line before it
-# (`gateway: …`), so those packages are unaffected.
+# pre-release), and creates the GitHub Release. The release body starts with
+# both images pinned by digest, `gateway: …` and then `image: …` (the node), and
+# GitHub's generated changelog follows. The Umbrel and StartOS packages follow
+# the release through the first line that starts with `image: `, so the
+# gateway's line does not affect them.
 #
 # Run it by hand (Actions → release → Run workflow) for a dry run: it builds
 # both images and pushes nothing, as it does on a pull request that changes the image.
@@ -148,13 +149,18 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: One image for both platforms, each
         run: |
+          # Count both images' digests before tagging either, so a missing
+          # gateway build cannot leave a tagged node image without a release.
+          for name in node gateway; do
+            count=$(find "digests/$name" -type f | wc -l)
+            [ "$count" -eq 2 ] || { echo "$name: expected 2 platform digests, got $count" >&2; exit 1; }
+          done
           for pair in "node $IMAGE" "gateway $GATEWAY_IMAGE"; do
             set -- $pair; image="$2"
             tags=(-t "$image:$VERSION")
             [ "$PRERELEASE" = true ] || tags+=(-t "$image:${VERSION%.*}")
             sources=()
             for d in "digests/$1"/*; do sources+=("$image@sha256:$(basename "$d")"); done
-            [ "${#sources[@]}" -eq 2 ] || { echo "$1: expected 2 platform digests, got ${#sources[@]}" >&2; exit 1; }
             docker buildx imagetools create "${tags[@]}" "${sources[@]}"
           done
       - name: Check them and pin them
@@ -175,6 +181,7 @@ jobs:
         run: |
           flags=(--generate-notes --verify-tag -R "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME")
           [ "$PRERELEASE" = true ] && flags+=(--prerelease)
-          # Keep `image: …` (the node) as the last line: the packages read it.
+          # The packages read the first line that starts with `image: ` (the
+          # node). --generate-notes adds the changelog after these lines.
           gh release create "$GITHUB_REF_NAME" "${flags[@]}" --notes "gateway: ${{ steps.pin.outputs.gateway }}
           image: ${{ steps.pin.outputs.ref }}"

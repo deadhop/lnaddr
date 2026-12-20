@@ -91,8 +91,9 @@ $ curl -s "http://127.0.0.1:8090/.well-known/lnurlp/alice/callback?amount=1" | j
 
 ## Quick start
 
-Each release publishes two images, for amd64 and arm64: `ghcr.io/deadhop/lnaddr-node` and
-`ghcr.io/deadhop/lnaddr-gateway`. You can also build them from this repository:
+Releases publish the node's image, `ghcr.io/deadhop/lnaddr-node`, for amd64 and arm64. From the
+release after 0.2.1 on, they also publish the gateway's, `ghcr.io/deadhop/lnaddr-gateway`. You
+can also build both from this repository:
 
 ```sh
 git clone https://github.com/deadhop/lnaddr && cd lnaddr
