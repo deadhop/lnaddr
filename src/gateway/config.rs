@@ -21,6 +21,10 @@ pub const BUILTIN: Option<&str> = option_env!("LNADDR_GATEWAY_BUILTIN");
 pub const KEY_FILE: &str = "gateway.key";
 pub const ADMIN_KEY_FILE: &str = "admin.key";
 pub const TOKEN_FILE: &str = "admin.token";
+/// Strict-Transport-Security for domains served over https: six months, no
+/// `includeSubDomains` or `preload`, since the gateway cannot know what else
+/// runs under the parent domain.
+pub const HSTS: &str = "max-age=15552000";
 
 /// Where to listen: a TCP address, or a Unix socket for a reverse proxy on
 /// the same host.
@@ -139,6 +143,8 @@ pub struct Layer {
     pub domains: Option<Vec<String>>,
     /// `http` for local testing; otherwise https (http for .onion).
     pub scheme: Option<String>,
+    /// Send Strict-Transport-Security on https domains (on unless turned off).
+    pub hsts: Option<bool>,
     pub trusted_proxies: Option<Vec<String>>,
     pub relays: Option<Vec<String>>,
     pub socks5: Option<String>,
@@ -176,6 +182,8 @@ pub struct Config {
     pub listen: Listen,
     pub domains: Vec<String>,
     pub scheme_override: Option<String>,
+    /// Strict-Transport-Security on https domains, unless a proxy already sends it.
+    pub hsts: bool,
     pub trusted_proxies: Vec<Net>,
     /// The proxy for relay connections, as a url.
     pub socks5: Option<String>,
@@ -200,6 +208,13 @@ impl Config {
         };
         format!("{scheme}://{domain}")
     }
+
+    /// The Strict-Transport-Security value for responses under `domain`:
+    /// only when its public URL is https, so onion services and http setups
+    /// never get it.
+    pub fn hsts_header(&self, domain: &str) -> Option<&'static str> {
+        (self.hsts && self.origin(domain).starts_with("https://")).then_some(HSTS)
+    }
 }
 
 fn merge(a: &mut Layer, b: Layer) {
@@ -211,6 +226,7 @@ fn merge(a: &mut Layer, b: Layer) {
         listen,
         domains,
         scheme,
+        hsts,
         trusted_proxies,
         relays,
         socks5,
@@ -285,6 +301,7 @@ fn env_layer(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Layer, String> {
         listen: get("LISTEN"),
         domains: get("DOMAINS").or(get("DOMAIN")).map(|v| settings::list(&v)),
         scheme: get("SCHEME"),
+        hsts: flag("HSTS")?,
         trusted_proxies: get("TRUSTED_PROXIES").map(|v| settings::list(&v)),
         relays: get("RELAYS").map(|v| settings::list(&v)),
         socks5: get("SOCKS5"),
@@ -437,6 +454,7 @@ pub fn load(builtin: Option<&str>, lookup: &dyn Fn(&str) -> Option<String>) -> R
         listen,
         domains,
         scheme_override,
+        hsts: l.hsts.unwrap_or(true),
         trusted_proxies,
         socks5,
         proxy_locked: l.proxy_locked.unwrap_or(false),
@@ -482,6 +500,8 @@ pub mod tests {
         assert_eq!(c.admin_listen, None);
         assert_eq!(c.origin("pay.example"), "https://pay.example");
         assert_eq!(c.origin("abc.onion"), "http://abc.onion");
+        assert_eq!(c.hsts_header("pay.example"), Some(HSTS));
+        assert_eq!(c.hsts_header("abc.onion"), None, "onion services are http");
         assert!(c.data_dir.ends_with("lnaddr-gateway-data"));
         assert_eq!(
             data_dir_only(None, &env(&[("HOME", "/h")])),
@@ -544,6 +564,7 @@ names = ["*"]
         assert_eq!(c.admin_listen.as_ref().unwrap().to_string(), "127.0.0.1:8081");
         assert!(!c.secure_cookie);
         assert_eq!(c.origin("a.example"), "http://a.example");
+        assert_eq!(c.hsts_header("a.example"), None, "never over http");
         // An existing configuration keeps working: its proxy is read as a url,
         // nobody manages the network remotely, and the proxies are not locked.
         assert_eq!(c.socks5.as_deref(), Some("socks5://127.0.0.1:9050"));
@@ -569,6 +590,23 @@ names = ["*"]
         let c = load_pairs(None, &pairs).unwrap();
         assert_eq!(c.admins, [admin]);
         assert!(!c.proxy_locked && c.sources.remote);
+    }
+
+    #[test]
+    fn hsts_can_be_left_to_the_proxy() {
+        let mut pairs = minimal();
+        pairs.push(("LNADDR_GATEWAY_HSTS", "off".into()));
+        let c = load_pairs(None, &pairs).unwrap();
+        assert!(!c.hsts);
+        assert_eq!(c.hsts_header("pay.example"), None);
+        let file = format!(
+            "domains = [\"x.io\"]\nhsts = false\n[[nodes]]\npubkey = \"{}\"\n",
+            node_hex()
+        );
+        assert_eq!(load_pairs(Some(&file), &[]).unwrap().hsts_header("x.io"), None);
+        let mut pairs = vec![("LNADDR_GATEWAY_HSTS", "on".to_string())];
+        pairs.extend(minimal());
+        assert!(load_pairs(Some(&file), &pairs).unwrap().hsts, "the environment wins");
     }
 
     #[test]
@@ -619,6 +657,7 @@ names = ["*"]
             ("LNADDR_GATEWAY_ADMINS", "nope", "admins: \"nope\""),
             ("LNADDR_GATEWAY_REMOTE", "maybe", "not on or off"),
             ("LNADDR_GATEWAY_PROXY_LOCKED", "maybe", "not on or off"),
+            ("LNADDR_GATEWAY_HSTS", "maybe", "not on or off"),
             ("LNADDR_GATEWAY_CONFIG", "/does/not/exist", "/does/not/exist"),
         ];
         for (k, v, want) in cases {

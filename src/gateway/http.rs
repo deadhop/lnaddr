@@ -9,13 +9,18 @@
 //! The LNURL paths share one prefix, so a reverse proxy forwards a single
 //! location. Nothing else is mounted here: the admin interface has its own
 //! listener and is unreachable from this one.
+//!
+//! Every response for a domain served over https carries
+//! Strict-Transport-Security, so the header is there even when the proxy in
+//! front cannot add it (`hsts = false` leaves it to the proxy).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
@@ -286,6 +291,19 @@ async fn not_found() -> Response {
     error(Fail::NotFound)
 }
 
+/// Strict-Transport-Security on every answer for an https domain, errors and
+/// unknown paths included. A request for no configured domain gets none.
+async fn hsts(State(p): State<Arc<Public>>, req: Request, next: Next) -> Response {
+    let trusted = req.extensions().get::<Peer>().is_some_and(|peer| p.trusted(*peer));
+    let value = p.domain(req.headers(), trusted).and_then(|d| p.cfg.hsts_header(&d));
+    let mut r = next.run(req).await;
+    if let Some(v) = value {
+        r.headers_mut()
+            .insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static(v));
+    }
+    r
+}
+
 pub fn router(p: Arc<Public>) -> Router {
     Router::new()
         .route("/.well-known/lnurlp/{name}", get(pay_params).options(preflight))
@@ -296,5 +314,6 @@ pub fn router(p: Arc<Public>) -> Router {
         )
         .route("/healthz", get(healthz))
         .fallback(not_found)
+        .layer(middleware::from_fn_with_state(p.clone(), hsts))
         .with_state(p)
 }
