@@ -1,6 +1,6 @@
 [package]
 name = "deadhop-lnaddr"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.88"
 description = "Lightning addresses (LUD-16) for a node behind NAT: a public gateway asks the node for invoices over ContextVM"
