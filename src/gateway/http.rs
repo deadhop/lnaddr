@@ -30,19 +30,26 @@ use serde_json::json;
 use crate::gateway::config::{Config, Listen};
 use crate::gateway::nodes::{Directory, Fail};
 use crate::gateway::server::Peer;
+use crate::gateway::zaps::Zapper;
 use crate::lnurl::{self, ErrorResponse, InvoiceResponse, PayRequest, VerifyResponse};
 use crate::ratelimit::RateLimiter;
+
+/// The longest callback query: room for a zap request (at most 4 KiB),
+/// percent-encoded.
+pub const MAX_QUERY: usize = 4 * crate::zap::MAX_REQUEST_BYTES;
 
 pub struct Public {
     pub cfg: Config,
     pub dir: Arc<Directory>,
+    /// Signs and sends zap receipts, with `zaps` on.
+    pub zapper: Option<Arc<Zapper>>,
     params_limit: RateLimiter,
     invoice_limit: RateLimiter,
     verify_limit: RateLimiter,
 }
 
 impl Public {
-    pub fn new(cfg: Config, dir: Arc<Directory>) -> Self {
+    pub fn new(cfg: Config, dir: Arc<Directory>, zapper: Option<Arc<Zapper>>) -> Self {
         if Self::socket_without_proxies(&cfg) {
             tracing::warn!(
                 "listening on a Unix socket without trusted_proxies: X-Forwarded-For is ignored and every \
@@ -65,6 +72,7 @@ impl Public {
             ),
             cfg,
             dir,
+            zapper,
         }
     }
 
@@ -174,7 +182,8 @@ async fn pay_params(
         return error(Fail::RateLimited);
     }
     match p.dir.pay_params(&name, &domain).await {
-        Ok(a) => {
+        Ok((a, node_zaps)) => {
+            let zapper = p.zapper.as_ref().filter(|_| node_zaps);
             let body = PayRequest {
                 tag: "payRequest".into(),
                 callback: format!("{}/.well-known/lnurlp/{name}/callback", p.cfg.origin(&domain)),
@@ -182,6 +191,8 @@ async fn pay_params(
                 max_sendable: a.max_sendable,
                 metadata: lnurl::metadata(&name, &domain, &a.description),
                 comment_allowed: (a.comment_allowed > 0).then_some(a.comment_allowed),
+                allows_nostr: zapper.map(|_| true),
+                nostr_pubkey: zapper.map(|z| z.pubkey()),
             };
             reply(
                 200,
@@ -207,7 +218,7 @@ async fn callback(
     let Some(domain) = p.domain(&headers, p.trusted(peer)) else {
         return error(Fail::NotFound);
     };
-    if uri.query().is_some_and(|q| q.len() > 4096) {
+    if uri.query().is_some_and(|q| q.len() > MAX_QUERY) {
         return error(Fail::Invalid("the request is too long".into()));
     }
     let Some(amount) = q.get("amount").and_then(|a| a.parse::<u64>().ok()) else {
@@ -217,8 +228,23 @@ async fn callback(
         return error(Fail::RateLimited);
     }
     let comment = q.get("comment").filter(|c| !c.is_empty()).cloned();
-    match p.dir.invoice(&name, &domain, amount, comment).await {
+    // A zap request without zaps on is ignored: the address never offered them.
+    let zap = match (q.get("nostr"), &p.zapper) {
+        (Some(json), Some(z)) => match z.accept(json, amount) {
+            Ok(accepted) => Some(accepted),
+            Err(e) => return error(Fail::Invalid(e)),
+        },
+        _ => None,
+    };
+    match p
+        .dir
+        .invoice(&name, &domain, amount, comment, zap.as_ref().map(|(r, _)| r))
+        .await
+    {
         Ok(issued) => {
+            if let (Some((request, relays)), Some(z)) = (zap, &p.zapper) {
+                z.watch(&name, &domain, &issued, request, relays);
+            }
             let verify = issued.verifies.then(|| {
                 format!(
                     "{}/.well-known/lnurlp/{name}/verify/{}",

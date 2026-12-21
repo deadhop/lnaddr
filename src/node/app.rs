@@ -541,6 +541,7 @@ pub async fn check(cfg: &Config, out: &mut dyn Write) -> ExitCode {
         }
     };
     let p = crate::proto::MakeInvoiceParams {
+        zap_request: None,
         name: probe.0.clone(),
         domain: "check.invalid".into(),
         amount_msat: probe.1,

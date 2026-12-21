@@ -15,6 +15,7 @@ pub mod proto;
 pub mod ratelimit;
 pub mod settings;
 pub mod tls;
+pub mod zap;
 
 /// Resolves when the service should stop. Boxed, so the functions taking it
 /// are compiled once rather than once per kind of future.

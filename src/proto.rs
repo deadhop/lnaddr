@@ -56,6 +56,10 @@ pub struct AddressList {
     /// Whether the node answers `verify_invoice` (older nodes do not).
     #[serde(default)]
     pub verifies: bool,
+    /// Whether the node binds invoices to zap requests (`zap_request` in
+    /// `make_invoice`); older nodes refuse that field.
+    #[serde(default)]
+    pub zaps: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -66,6 +70,10 @@ pub struct MakeInvoiceParams {
     pub amount_msat: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// A NIP-57 zap request (kind 9734) as the wallet sent it: the invoice's
+    /// description hash is then its SHA-256 instead of the metadata's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zap_request: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -286,7 +294,7 @@ mod tests {
             "addresses": [], "payee": null, "network": "regtest"
         }))
         .unwrap();
-        assert!(!old.verifies);
+        assert!(!old.verifies && !old.zaps);
     }
 
     #[test]

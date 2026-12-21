@@ -72,7 +72,8 @@ fn spawn_conn(io: Box<dyn Io>, peer: Peer, app: Router, permit: tokio::sync::Own
         b.http1()
             .timer(TokioTimer::new())
             .header_read_timeout(idle)
-            .max_buf_size(16 * 1024);
+            // The request line and headers: room for the longest callback query.
+            .max_buf_size(2 * crate::gateway::http::MAX_QUERY);
         let _ = b
             .http1_only()
             .serve_connection(TokioIo::new(io), TowerToHyperService::new(svc))

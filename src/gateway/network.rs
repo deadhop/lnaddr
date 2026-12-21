@@ -273,6 +273,19 @@ impl Network {
     }
 
     /// Tell the network views a key's public key.
+    /// How a zap receipt leaves: the gateway key's default route now, so
+    /// receipts follow the same proxy and kill switch as invoice requests.
+    /// `None` while that route is off (kill switch, blocked, proxy down);
+    /// `Some(None)` straight; `Some(Some(proxy))` through a proxy.
+    pub fn zap_route(&self) -> Option<Option<crate::pool::ProxySpec>> {
+        use deadhop_netengine::proxypool::Connection;
+        match self.runtime.connection_for(self, GATEWAY_LANE) {
+            Connection::Direct => Some(None),
+            Connection::Via(url) => deadhop_net::relay::parse_proxy(&url).ok(),
+            Connection::Off => None,
+        }
+    }
+
     pub fn set_pubkey(&self, lane: &'static str, hex: &str) {
         lock(&self.pubkeys).insert(lane, hex.to_string());
     }
@@ -1192,6 +1205,25 @@ mod tests {
         off.load_network();
         assert!(off.proxies_locked() && off.get_network(&admin(), None).unwrap().proxy_locked);
         assert_eq!(NetworkHost::audit_facts(&off).lock_setting, REMOTE_OFF);
+    }
+
+    #[tokio::test]
+    async fn zap_receipts_follow_the_gateway_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let straight = Network::new(cfg(dir.path()));
+        assert_eq!(straight.zap_route(), Some(None));
+        // A proxy not probed yet (or down): nothing leaves.
+        let mut c = cfg(dir.path());
+        c.socks5 = Some("socks5://127.0.0.1:1".into());
+        assert_eq!(Network::new(c).zap_route(), None);
+        let relay = MockRelay::run().await.unwrap();
+        let (port, _proxy) = deadhop_net::testing::socks5_proxy(None).await;
+        let url = format!("socks5://127.0.0.1:{port}");
+        let mut c = gateway_config_for(vec![node(&[&relay.url().await.to_string()])], dir.path());
+        c.socks5 = Some(url.clone());
+        let net = Network::new(c);
+        net.runtime.refresh_pool(&net).await;
+        assert_eq!(net.zap_route(), Some(deadhop_net::relay::parse_proxy(&url).unwrap()));
     }
 
     #[tokio::test]

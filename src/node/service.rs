@@ -21,6 +21,7 @@ use crate::proto::{
     LookupInvoiceParams, MadeInvoice, MakeInvoiceParams, Status, Verified, VerifyInvoiceParams,
 };
 use crate::ratelimit::RateLimiter;
+use crate::zap;
 use deadhop_netengine::proxypool::Posture;
 
 /// How far a request's timestamp may be from the node's clock.
@@ -247,6 +248,7 @@ impl Service {
             payee: lock(&self.payee).clone(),
             network: network_name(self.cfg.network).into(),
             verifies: true,
+            zaps: true,
         })
     }
 
@@ -289,6 +291,11 @@ impl Service {
                 format!("comments are at most {} characters", address.comment_allowed),
             ));
         }
+        // A zap request replaces the metadata as what the invoice commits to.
+        let zap = match &p.zap_request {
+            Some(z) => Some(zap::check_request(z, p.amount_msat).map_err(|e| refuse(code::INVALID, e))?),
+            None => None,
+        };
         if !limiter.allow(limit_key, (self.now)()) {
             return Err(refuse(code::RATE_LIMITED, "too many invoices; try again in a minute"));
         }
@@ -297,7 +304,10 @@ impl Service {
             .await
             .map_err(|_| refuse(code::BUSY, "the node is busy; try again"))?
             .expect("the semaphore is never closed");
-        let metadata = lnurl::metadata(&p.name, &p.domain, &address.description);
+        let metadata = match zap {
+            Some(z) => z.json,
+            None => lnurl::metadata(&p.name, &p.domain, &address.description),
+        };
         let label = format!(
             "lnaddr-{}-{}",
             p.name,
@@ -753,6 +763,7 @@ pub mod tests {
 
     fn params(name: &str, msat: u64) -> MakeInvoiceParams {
         MakeInvoiceParams {
+            zap_request: None,
             name: name.into(),
             domain: "pay.example".into(),
             amount_msat: msat,
@@ -765,6 +776,39 @@ pub mod tests {
         let url = serve(fake.clone()).await;
         let dir = tempfile::tempdir().unwrap();
         (Service::new(test_config(&url, kind, dir.path())), fake, dir)
+    }
+
+    #[tokio::test]
+    async fn a_zap_request_is_what_the_invoice_commits_to() {
+        for kind in [Kind::Lnd, Kind::Cln, Kind::Phoenixd, Kind::Lnbits] {
+            let (svc, _fake, _dir) = rig(kind).await;
+            let gw = caller(&gateway_keys());
+            assert!(svc.list_addresses(&gw).unwrap().zaps);
+            let r = crate::zap::tests::recipient();
+            let json = crate::zap::tests::request(&Keys::generate(), vec![vec!["p", &r], vec!["amount", "21000"]]);
+            let mut p = params("alice", 21_000);
+            p.zap_request = Some(json.clone());
+            let made = svc.make_invoice(&gw, p).await.unwrap();
+            let want = Expect {
+                amount_msat: 21_000,
+                description_hash: lnurl::description_hash(&json),
+                network: Some(Network::Regtest),
+                payee: None,
+                now: crate::unix_now(),
+                min_expiry: Duration::from_secs(60),
+            };
+            assert_eq!(
+                bolt11::check(&made.pr, &want).unwrap().payment_hash,
+                made.payment_hash,
+                "{kind:?}"
+            );
+            // A request that does not hold up makes no invoice.
+            let mut p = params("alice", 22_000);
+            p.zap_request = Some(json);
+            let e = svc.make_invoice(&gw, p).await.unwrap_err();
+            assert_eq!(e.code, code::INVALID);
+            assert!(e.message.contains("amount differs"), "{}", e.message);
+        }
     }
 
     #[tokio::test]
