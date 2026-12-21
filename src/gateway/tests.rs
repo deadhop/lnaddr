@@ -39,6 +39,7 @@ pub fn gateway_config_for(nodes: Vec<NodeConfig>, data: &std::path::Path) -> Con
         listen: Listen::Tcp("127.0.0.1:0".parse().unwrap()),
         domains: vec!["pay.example".into()],
         scheme_override: Some("http".into()),
+        hsts: false,
         trusted_proxies: vec![],
         socks5: None,
         proxy_locked: false,
@@ -284,6 +285,10 @@ async fn the_public_listener_serves_lnurl_paths_and_nothing_else() {
     assert_eq!(r.headers()["access-control-allow-origin"], "*");
     assert_eq!(r.headers()["content-type"], "application/json");
     assert_eq!(r.headers()["cache-control"], "public, max-age=60");
+    assert!(
+        r.headers().get("strict-transport-security").is_none(),
+        "the test stack serves http"
+    );
     let pre = s
         .http
         .request(
@@ -315,6 +320,65 @@ async fn the_public_listener_serves_lnurl_paths_and_nothing_else() {
     }
     let (status, health) = s.get("/healthz").await;
     assert_eq!((status, health["status"].as_str()), (200, Some("ok")));
+    s.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn https_domains_get_strict_transport_security_on_every_answer() {
+    let s = stack_with(Kind::Lnd, |c| {
+        c.scheme_override = None;
+        c.hsts = true;
+        c.domains = vec!["pay.example".into(), "tips.onion".into()];
+    })
+    .await;
+    let hsts = |host: &'static str, path: &'static str| {
+        let r = s.http.get(format!("{}{path}", s.base())).header("host", host);
+        async move {
+            let r = r.send().await.unwrap();
+            let v = r
+                .headers()
+                .get("strict-transport-security")
+                .map(|v| v.to_str().unwrap().to_string());
+            (r.status().as_u16(), v)
+        }
+    };
+    let want = Some(crate::gateway::config::HSTS.to_string());
+    assert_eq!(
+        hsts("pay.example", "/.well-known/lnurlp/alice").await,
+        (200, want.clone())
+    );
+    assert_eq!(
+        hsts("pay.example", "/.well-known/lnurlp/nobody").await,
+        (404, want.clone())
+    );
+    assert_eq!(hsts("pay.example", "/admin").await, (404, want.clone()));
+    assert_eq!(hsts("pay.example", "/healthz").await, (200, want));
+    assert_eq!(
+        hsts("tips.onion", "/healthz").await,
+        (200, None),
+        "an onion service is served over http"
+    );
+    assert_eq!(
+        hsts("evil.example", "/healthz").await,
+        (200, None),
+        "no configured domain, no header"
+    );
+    s.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strict_transport_security_is_left_to_the_proxy_by_default() {
+    let s = stack_with(Kind::Lnd, |c| c.scheme_override = None).await;
+    assert!(!s.cfg.hsts);
+    let r = s
+        .http
+        .get(format!("{}/healthz", s.base()))
+        .header("host", "pay.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r.headers().get("strict-transport-security").is_none());
     s.stop().await;
 }
 
