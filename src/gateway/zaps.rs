@@ -98,13 +98,14 @@ impl Watch {
     }
 
     /// The zaps to check now: due, at most one per node and
-    /// [`CHECKS_AT_ONCE`] in all, within each node's checks a minute. A zap
-    /// whose node has used its minute waits until a check is free.
+    /// [`CHECKS_AT_ONCE`] in all, within each node's checks a minute, the
+    /// longest due first. A zap whose node has used its minute keeps its
+    /// place: it is not moved behind zaps checked since.
     fn take_due(&mut self, now: Instant) -> Vec<Pending> {
         self.pending.sort_by_key(|p| p.next);
         let mut taken = Vec::new();
         let mut kept = Vec::new();
-        for mut p in std::mem::take(&mut self.pending) {
+        for p in std::mem::take(&mut self.pending) {
             let asked = self.asked.entry(p.node).or_default();
             while asked
                 .front()
@@ -113,10 +114,8 @@ impl Watch {
                 asked.pop_front();
             }
             let busy = self.busy.get(&p.node).copied().unwrap_or(0);
-            if p.next > now || busy > 0 || self.busy.values().sum::<usize>() >= CHECKS_AT_ONCE {
-                kept.push(p);
-            } else if asked.len() >= CHECKS_PER_MINUTE {
-                p.next = asked[0] + Duration::from_secs(60);
+            let full = asked.len() >= CHECKS_PER_MINUTE;
+            if p.next > now || busy > 0 || full || self.busy.values().sum::<usize>() >= CHECKS_AT_ONCE {
                 kept.push(p);
             } else {
                 asked.push_back(now);
@@ -129,7 +128,8 @@ impl Watch {
     }
 
     /// When the next zap could be checked: the earliest due on a node not
-    /// busy, or [`LONGEST_WAIT`] (a check that ends wakes the loop).
+    /// busy, once that node has a check left in its minute, or
+    /// [`LONGEST_WAIT`] (a check that ends wakes the loop).
     fn next_wake(&self) -> Option<Instant> {
         if self.checking() >= CHECKS_AT_ONCE {
             return None;
@@ -137,8 +137,15 @@ impl Watch {
         self.pending
             .iter()
             .filter(|p| !self.busy.contains_key(&p.node))
-            .map(|p| p.next)
+            .map(|p| self.free_at(p.node).map_or(p.next, |free| p.next.max(free)))
             .min()
+    }
+
+    /// When `node`, its minute used up, has a check left again.
+    fn free_at(&self, node: usize) -> Option<Instant> {
+        let asked = self.asked.get(&node)?;
+        let n = asked.len().checked_sub(CHECKS_PER_MINUTE)?;
+        Some(asked[n] + Duration::from_secs(60))
     }
 
     fn done(&mut self, node: usize) {
@@ -606,8 +613,55 @@ pub mod tests {
         }
         w.pending.push(pending(7, at));
         assert!(w.take_due(at).is_empty());
-        assert_eq!(w.pending[0].next, t0 + Duration::from_secs(60));
+        // It keeps its place, and the loop sleeps until the oldest check is a minute old.
+        assert_eq!(w.pending[0].next, at);
+        assert_eq!(w.next_wake(), Some(t0 + Duration::from_secs(60)));
         assert_eq!(w.take_due(t0 + Duration::from_secs(60)).len(), 1);
+    }
+
+    #[test]
+    fn with_a_full_list_every_zap_gets_checked_in_turn() {
+        // MAX_PENDING_PER_NODE unpaid zaps on one node, arriving 100 ms apart,
+        // run for ten minutes on a simulated clock.
+        let t0 = Instant::now();
+        let mut w = Watch::default();
+        for i in 0..MAX_PENDING_PER_NODE {
+            let mut p = pending(1, t0 + Duration::from_millis(100 * i as u64) + FIRST_CHECK);
+            p.payment_hash = format!("{i:064x}");
+            w.pending.push(p);
+        }
+        let unpaid = || -> Result<Verified, Fail> {
+            Ok(Verified {
+                settled: false,
+                preimage: None,
+                pr: "lnbc1".into(),
+                unchecked: false,
+            })
+        };
+        let mut checked: HashMap<String, Vec<Instant>> = HashMap::new();
+        let mut now = t0;
+        let end = t0 + Duration::from_secs(600);
+        while now < end {
+            for p in w.take_due(now) {
+                checked.entry(p.payment_hash.clone()).or_default().push(now);
+                w.done(p.node);
+                let Next::Again(p) = decide(p, unpaid(), 0, now) else { panic!("an unpaid zap is watched on") };
+                w.pending.push(*p);
+            }
+            // The loop never spins: it always sleeps until something is due.
+            let next = w.next_wake().unwrap();
+            assert!(next > now);
+            now = next;
+        }
+        assert_eq!(checked.len(), MAX_PENDING_PER_NODE, "every zap was checked");
+        let total: usize = checked.values().map(Vec::len).sum();
+        assert!(total <= CHECKS_PER_MINUTE * 10 + CHECKS_PER_MINUTE, "{total} checks");
+        let longest = checked
+            .values()
+            .flat_map(|t| t.windows(2).map(|w| w[1] - w[0]))
+            .max()
+            .unwrap();
+        assert!(longest <= Duration::from_secs(150), "longest gap {longest:?}");
     }
 
     #[test]
