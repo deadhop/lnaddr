@@ -143,7 +143,7 @@ pub struct Layer {
     pub domains: Option<Vec<String>>,
     /// `http` for local testing; otherwise https (http for .onion).
     pub scheme: Option<String>,
-    /// Send Strict-Transport-Security on https domains (on unless turned off).
+    /// Send Strict-Transport-Security on https domains (off unless turned on).
     pub hsts: Option<bool>,
     pub trusted_proxies: Option<Vec<String>>,
     pub relays: Option<Vec<String>>,
@@ -182,7 +182,8 @@ pub struct Config {
     pub listen: Listen,
     pub domains: Vec<String>,
     pub scheme_override: Option<String>,
-    /// Strict-Transport-Security on https domains, unless a proxy already sends it.
+    /// Strict-Transport-Security on https domains. Off by default: most
+    /// deployments set security headers in their reverse proxy.
     pub hsts: bool,
     pub trusted_proxies: Vec<Net>,
     /// The proxy for relay connections, as a url.
@@ -454,7 +455,7 @@ pub fn load(builtin: Option<&str>, lookup: &dyn Fn(&str) -> Option<String>) -> R
         listen,
         domains,
         scheme_override,
-        hsts: l.hsts.unwrap_or(true),
+        hsts: l.hsts.unwrap_or(false),
         trusted_proxies,
         socks5,
         proxy_locked: l.proxy_locked.unwrap_or(false),
@@ -500,8 +501,8 @@ pub mod tests {
         assert_eq!(c.admin_listen, None);
         assert_eq!(c.origin("pay.example"), "https://pay.example");
         assert_eq!(c.origin("abc.onion"), "http://abc.onion");
-        assert_eq!(c.hsts_header("pay.example"), Some(HSTS));
-        assert_eq!(c.hsts_header("abc.onion"), None, "onion services are http");
+        assert!(!c.hsts, "off unless turned on");
+        assert_eq!(c.hsts_header("pay.example"), None);
         assert!(c.data_dir.ends_with("lnaddr-gateway-data"));
         assert_eq!(
             data_dir_only(None, &env(&[("HOME", "/h")])),
@@ -593,20 +594,21 @@ names = ["*"]
     }
 
     #[test]
-    fn hsts_can_be_left_to_the_proxy() {
+    fn hsts_is_opt_in() {
         let mut pairs = minimal();
-        pairs.push(("LNADDR_GATEWAY_HSTS", "off".into()));
+        pairs.push(("LNADDR_GATEWAY_HSTS", "on".into()));
         let c = load_pairs(None, &pairs).unwrap();
-        assert!(!c.hsts);
-        assert_eq!(c.hsts_header("pay.example"), None);
+        assert!(c.hsts);
+        assert_eq!(c.hsts_header("pay.example"), Some(HSTS));
+        assert_eq!(c.hsts_header("abc.onion"), None, "onion services are http");
         let file = format!(
-            "domains = [\"x.io\"]\nhsts = false\n[[nodes]]\npubkey = \"{}\"\n",
+            "domains = [\"x.io\"]\nhsts = true\n[[nodes]]\npubkey = \"{}\"\n",
             node_hex()
         );
-        assert_eq!(load_pairs(Some(&file), &[]).unwrap().hsts_header("x.io"), None);
-        let mut pairs = vec![("LNADDR_GATEWAY_HSTS", "on".to_string())];
+        assert_eq!(load_pairs(Some(&file), &[]).unwrap().hsts_header("x.io"), Some(HSTS));
+        let mut pairs = vec![("LNADDR_GATEWAY_HSTS", "off".to_string())];
         pairs.extend(minimal());
-        assert!(load_pairs(Some(&file), &pairs).unwrap().hsts, "the environment wins");
+        assert!(!load_pairs(Some(&file), &pairs).unwrap().hsts, "the environment wins");
     }
 
     #[test]

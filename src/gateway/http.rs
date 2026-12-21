@@ -10,9 +10,10 @@
 //! location. Nothing else is mounted here: the admin interface has its own
 //! listener and is unreachable from this one.
 //!
-//! Every response for a domain served over https carries
-//! Strict-Transport-Security, so the header is there even when the proxy in
-//! front cannot add it (`hsts = false` leaves it to the proxy).
+//! With `hsts = true`, every response for a domain served over https carries
+//! Strict-Transport-Security, for setups whose proxy cannot add it (StartOS,
+//! Umbrel). Off by default: the layer is not mounted at all, and the header is
+//! left to the reverse proxy.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -305,7 +306,7 @@ async fn hsts(State(p): State<Arc<Public>>, req: Request, next: Next) -> Respons
 }
 
 pub fn router(p: Arc<Public>) -> Router {
-    Router::new()
+    let r = Router::new()
         .route("/.well-known/lnurlp/{name}", get(pay_params).options(preflight))
         .route("/.well-known/lnurlp/{name}/callback", get(callback).options(preflight))
         .route(
@@ -313,7 +314,11 @@ pub fn router(p: Arc<Public>) -> Router {
             get(verify).options(preflight),
         )
         .route("/healthz", get(healthz))
-        .fallback(not_found)
-        .layer(middleware::from_fn_with_state(p.clone(), hsts))
-        .with_state(p)
+        .fallback(not_found);
+    let r = if p.cfg.hsts {
+        r.layer(middleware::from_fn_with_state(p.clone(), hsts))
+    } else {
+        r
+    };
+    r.with_state(p)
 }

@@ -39,7 +39,7 @@ pub fn gateway_config_for(nodes: Vec<NodeConfig>, data: &std::path::Path) -> Con
         listen: Listen::Tcp("127.0.0.1:0".parse().unwrap()),
         domains: vec!["pay.example".into()],
         scheme_override: Some("http".into()),
-        hsts: true,
+        hsts: false,
         trusted_proxies: vec![],
         socks5: None,
         proxy_locked: false,
@@ -327,6 +327,7 @@ async fn the_public_listener_serves_lnurl_paths_and_nothing_else() {
 async fn https_domains_get_strict_transport_security_on_every_answer() {
     let s = stack_with(Kind::Lnd, |c| {
         c.scheme_override = None;
+        c.hsts = true;
         c.domains = vec!["pay.example".into(), "tips.onion".into()];
     })
     .await;
@@ -362,6 +363,22 @@ async fn https_domains_get_strict_transport_security_on_every_answer() {
         (200, None),
         "no configured domain, no header"
     );
+    s.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strict_transport_security_is_left_to_the_proxy_by_default() {
+    let s = stack_with(Kind::Lnd, |c| c.scheme_override = None).await;
+    assert!(!s.cfg.hsts);
+    let r = s
+        .http
+        .get(format!("{}/healthz", s.base()))
+        .header("host", "pay.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r.headers().get("strict-transport-security").is_none());
     s.stop().await;
 }
 
