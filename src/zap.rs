@@ -8,7 +8,9 @@
 //! text it would not accept from the gateway.
 
 use nostr_sdk::nips::nip01::Coordinate;
-use nostr_sdk::prelude::{Event, EventBuilder, EventId, JsonUtil, Keys, Kind, PublicKey, Tag, Timestamp, Url};
+use nostr_sdk::prelude::{
+    Event, EventBuilder, EventId, JsonUtil, Keys, Kind, PublicKey, RelayUrl, Tag, Timestamp, Url,
+};
 
 /// Longest zap request accepted, in bytes. A request is a small event: a
 /// short message and a list of relays.
@@ -36,6 +38,11 @@ fn values<'a>(event: &'a Event, name: &str) -> Vec<&'a [String]> {
         .filter(|t| t.first().is_some_and(|n| n == name))
         .map(|t| &t[1..])
         .collect()
+}
+
+/// The first value of the first `name` tag of `event`.
+pub fn tag_value<'a>(event: &'a Event, name: &str) -> Option<&'a str> {
+    values(event, name).first().and_then(|v| v.first()).map(String::as_str)
 }
 
 /// At most one `name` tag, and its value passes `ok`.
@@ -76,8 +83,10 @@ pub fn check_request(json: &str, amount_msat: u64) -> Result<ZapRequest, String>
         _ => return Err("the zap request's amount differs from the amount asked for".into()),
     }
     let mut relays: Vec<String> = Vec::new();
+    // Read the way the relay pool will read them: a URL it would refuse is
+    // skipped here, so it cannot keep the receipt from the others.
     for url in values(&event, "relays").into_iter().flatten() {
-        let ok = Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "ws" | "wss") && u.host_str().is_some());
+        let ok = RelayUrl::parse(url).is_ok() && Url::parse(url).is_ok_and(|u| u.host_str().is_some());
         if ok && !relays.contains(url) && relays.len() < MAX_RELAYS {
             relays.push(url.clone());
         }
@@ -89,12 +98,30 @@ pub fn check_request(json: &str, amount_msat: u64) -> Result<ZapRequest, String>
     })
 }
 
-/// Whether a receipt may go to `relay`: `wss://` on a host outside this
-/// machine and the local network, so a zap request cannot point the gateway
-/// at something internal.
+/// Whether a receipt may go to `relay`: `wss://` on a host that does not
+/// name this machine or a private network, so a zap request cannot point the
+/// gateway at something internal by its address. A public name that resolves
+/// to a private address is not caught here.
 pub fn public_relay(relay: &str) -> bool {
-    Url::parse(relay)
-        .is_ok_and(|u| u.scheme() == "wss" && u.host_str().is_some_and(|h| !deadhop_net::hosts::is_private_host(h)))
+    Url::parse(relay).is_ok_and(|u| u.scheme() == "wss" && u.host_str().is_some_and(public_host))
+}
+
+/// A host as a URL parser gives it: not this machine or a private network,
+/// written in any of the ways an address can be (a trailing dot, the
+/// unspecified address, an IPv4 address inside IPv6).
+fn public_host(host: &str) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    let v4 = |ip: Ipv4Addr| !(ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast());
+    let ok = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => v4(ip),
+        Ok(IpAddr::V6(ip)) => match ip.to_ipv4_mapped() {
+            Some(mapped) => return v4(mapped) && public_host(&mapped.to_string()),
+            None => !(ip.is_unspecified() || ip.is_multicast()),
+        },
+        Err(_) => true,
+    };
+    ok && !deadhop_net::hosts::is_private_host(host)
 }
 
 /// The zap receipt for a paid `request`, signed by `keys` (the gateway's zap
@@ -157,6 +184,7 @@ pub mod tests {
                     "wss://relay.example",
                     "https://no.example",
                     "nonsense",
+                    "wss://a.example,wss://b.example",
                 ],
                 vec!["e", &"ab".repeat(32)],
             ],
@@ -212,16 +240,34 @@ pub mod tests {
 
     #[test]
     fn receipts_only_go_to_public_wss_relays() {
-        for ok in ["wss://relay.example", "wss://relay.example:444/path", "wss://abc.onion"] {
+        for ok in [
+            "wss://relay.example",
+            "wss://relay.example.",
+            "wss://relay.example:444/path",
+            "wss://abc.onion",
+            "wss://8.8.8.8",
+            "wss://[2001:db8::1]",
+            "wss://[::ffff:8.8.8.8]",
+        ] {
             assert!(public_relay(ok), "{ok}");
         }
         for bad in [
             "ws://relay.example",
             "wss://127.0.0.1",
             "wss://localhost:7447",
+            "wss://localhost.",
             "wss://10.0.0.5",
             "wss://box.local",
+            "wss://box.local.",
+            "wss://0.0.0.0",
+            "wss://255.255.255.255",
+            "wss://224.0.0.1",
+            "wss://[::]",
             "wss://[::1]",
+            "wss://[ff02::1]",
+            "wss://[::ffff:127.0.0.1]",
+            "wss://[::ffff:10.0.0.1]",
+            "wss://[::ffff:0.0.0.0]",
             "nonsense",
         ] {
             assert!(!public_relay(bad), "{bad}");

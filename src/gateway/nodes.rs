@@ -423,6 +423,12 @@ impl Directory {
     }
 
     /// The address `name@domain`, refreshing (rate-limited) on a miss.
+    /// Which node serves `name@domain`, as far as the cache knows: zap
+    /// checks are counted per node.
+    pub fn node_of(&self, name: &str, domain: &str) -> Option<usize> {
+        self.find_cached(name, domain).map(|(i, _, _)| i)
+    }
+
     pub async fn find(&self, name: &str, domain: &str) -> Result<(usize, AddressInfo, Option<Network>), Fail> {
         if let Some(hit) = self.find_cached(name, domain) {
             return Ok(hit);
@@ -692,6 +698,7 @@ mod tests {
             settled,
             preimage,
             pr: pr.clone(),
+            unchecked: false,
         };
         let good = Some(hex::encode(preimage));
         assert_eq!(

@@ -230,7 +230,7 @@ async fn callback(
     let comment = q.get("comment").filter(|c| !c.is_empty()).cloned();
     // A zap request without zaps on is ignored: the address never offered them.
     let zap = match (q.get("nostr"), &p.zapper) {
-        (Some(json), Some(z)) => match z.accept(json, amount) {
+        (Some(json), Some(z)) => match z.accept(&name, &domain, json, amount) {
             Ok(accepted) => Some(accepted),
             Err(e) => return error(Fail::Invalid(e)),
         },

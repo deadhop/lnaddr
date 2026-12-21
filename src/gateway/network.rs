@@ -272,7 +272,6 @@ impl Network {
         *self.live.write().unwrap_or_else(std::sync::PoisonError::into_inner) = next;
     }
 
-    /// Tell the network views a key's public key.
     /// How a zap receipt leaves: the gateway key's default route now, so
     /// receipts follow the same proxy and kill switch as invoice requests.
     /// `None` while that route is off (kill switch, blocked, proxy down);
@@ -286,6 +285,7 @@ impl Network {
         }
     }
 
+    /// Tell the network views a key's public key.
     pub fn set_pubkey(&self, lane: &'static str, hex: &str) {
         lock(&self.pubkeys).insert(lane, hex.to_string());
     }

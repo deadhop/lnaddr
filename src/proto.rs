@@ -252,6 +252,11 @@ pub struct Verified {
     /// Only once settled.
     pub preimage: Option<String>,
     pub pr: String,
+    /// The node did not ask its backend this time (it did a moment ago, or
+    /// its lookups a minute are spent), so `settled: false` may be out of
+    /// date. Older nodes leave it out: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
 }
 
 /// Whether `s` is a payment hash: 64 lower-case hex digits.
