@@ -86,6 +86,11 @@ pub struct PayRequest {
     pub metadata: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment_allowed: Option<u16>,
+    /// NIP-57: this address takes zap requests, and `nostr_pubkey` signs the receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allows_nostr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nostr_pubkey: Option<String>,
 }
 
 /// Second LUD-06 response: the invoice, and where to ask whether it was
@@ -202,15 +207,26 @@ mod tests {
             max_sendable: 2000,
             metadata: "[]".into(),
             comment_allowed: Some(10),
+            allows_nostr: Some(true),
+            nostr_pubkey: Some("ab".into()),
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v["minSendable"], 1000);
         assert_eq!(v["commentAllowed"], 10);
+        assert_eq!(
+            (v["allowsNostr"].clone(), v["nostrPubkey"].clone()),
+            (true.into(), "ab".into())
+        );
         let none = PayRequest {
             comment_allowed: None,
+            allows_nostr: None,
+            nostr_pubkey: None,
             ..p
         };
-        assert!(serde_json::to_value(&none).unwrap().get("commentAllowed").is_none());
+        let v = serde_json::to_value(&none).unwrap();
+        assert!(["commentAllowed", "allowsNostr", "nostrPubkey"]
+            .iter()
+            .all(|k| v.get(k).is_none()));
         let e = serde_json::to_value(ErrorResponse::new("no")).unwrap();
         assert_eq!(e, serde_json::json!({"status": "ERROR", "reason": "no"}));
         let i = serde_json::to_value(InvoiceResponse {

@@ -40,6 +40,7 @@ pub fn gateway_config_for(nodes: Vec<NodeConfig>, data: &std::path::Path) -> Con
         domains: vec!["pay.example".into()],
         scheme_override: Some("http".into()),
         hsts: false,
+        zaps: false,
         trusted_proxies: vec![],
         socks5: None,
         proxy_locked: false,
@@ -419,7 +420,7 @@ async fn names_tags_and_amounts_are_checked_before_the_node_is_asked() {
     }
     let long = format!(
         "/.well-known/lnurlp/alice/callback?amount=1000&comment={}",
-        "x".repeat(5000)
+        "x".repeat(crate::gateway::http::MAX_QUERY)
     );
     assert!(s.get(&long).await.1["reason"].as_str().unwrap().contains("too long"));
     assert_eq!(calls(), 0, "nothing invalid reached the backend");

@@ -21,6 +21,7 @@ use crate::proto::{
     LookupInvoiceParams, MadeInvoice, MakeInvoiceParams, Status, Verified, VerifyInvoiceParams,
 };
 use crate::ratelimit::RateLimiter;
+use crate::zap;
 use deadhop_netengine::proxypool::Posture;
 
 /// How far a request's timestamp may be from the node's clock.
@@ -247,6 +248,7 @@ impl Service {
             payee: lock(&self.payee).clone(),
             network: network_name(self.cfg.network).into(),
             verifies: true,
+            zaps: true,
         })
     }
 
@@ -289,6 +291,11 @@ impl Service {
                 format!("comments are at most {} characters", address.comment_allowed),
             ));
         }
+        // A zap request replaces the metadata as what the invoice commits to.
+        let zap = match &p.zap_request {
+            Some(z) => Some(zap::check_request(z, p.amount_msat).map_err(|e| refuse(code::INVALID, e))?),
+            None => None,
+        };
         if !limiter.allow(limit_key, (self.now)()) {
             return Err(refuse(code::RATE_LIMITED, "too many invoices; try again in a minute"));
         }
@@ -297,7 +304,10 @@ impl Service {
             .await
             .map_err(|_| refuse(code::BUSY, "the node is busy; try again"))?
             .expect("the semaphore is never closed");
-        let metadata = lnurl::metadata(&p.name, &p.domain, &address.description);
+        let metadata = match zap {
+            Some(z) => z.json,
+            None => lnurl::metadata(&p.name, &p.domain, &address.description),
+        };
         let label = format!(
             "lnaddr-{}-{}",
             p.name,
@@ -355,6 +365,13 @@ impl Service {
     /// whether it was paid (unless it was, or it is long expired, or the
     /// backend was asked a moment ago).
     async fn refreshed(&self, payment_hash: &str) -> Result<Record, Refusal> {
+        self.refreshed_checked(payment_hash).await.map(|(r, _)| r)
+    }
+
+    /// [`Self::refreshed`], and whether its state is current: false when the
+    /// invoice could still be paid but the backend was not asked this time
+    /// (asked a moment ago, or the lookups a minute are spent).
+    async fn refreshed_checked(&self, payment_hash: &str) -> Result<(Record, bool), Refusal> {
         if !proto::valid_payment_hash(payment_hash) {
             return Err(refuse(code::INVALID, "payment_hash must be 64 lower-case hex digits"));
         }
@@ -363,8 +380,11 @@ impl Service {
             .get(payment_hash)
             .cloned()
             .ok_or_else(|| refuse(code::NOT_FOUND, "no invoice with that payment hash was made here"))?;
-        if !r.open(now) || !self.due(payment_hash, now) {
-            return Ok(r);
+        if !r.open(now) {
+            return Ok((r, true));
+        }
+        if !self.due(payment_hash, now) {
+            return Ok((r, false));
         }
         let found = self
             .backend
@@ -372,7 +392,7 @@ impl Service {
             .await
             .map_err(|e| self.lookup_failure(e))?;
         self.backend_answered();
-        let Some(paid) = found else { return Ok(r) };
+        let Some(paid) = found else { return Ok((r, true)) };
         let matches = hex::decode(&paid.preimage).is_ok_and(|p| hex::encode(lnurl::sha256(&p)) == payment_hash);
         if !matches {
             return Err(self.lookup_failure("the backend's preimage does not match the payment hash".into()));
@@ -388,11 +408,12 @@ impl Service {
             preimage: Some(paid.preimage),
             ..r
         };
-        Ok(ledger
+        let r = ledger
             .get(payment_hash)
             .cloned()
             .filter(|r| r.settled_at.is_some())
-            .unwrap_or(paid))
+            .unwrap_or(paid);
+        Ok((r, true))
     }
 
     /// Whether the backend may be asked about this invoice now (not a moment
@@ -509,7 +530,7 @@ impl Service {
     /// paid. Only what the payer already knows, or learns by paying.
     pub async fn verify_invoice(&self, c: &Caller, p: VerifyInvoiceParams) -> Result<Verified, Refusal> {
         self.role(c)?;
-        let r = self.refreshed(&p.payment_hash).await?;
+        let (r, checked) = self.refreshed_checked(&p.payment_hash).await?;
         if r.name != p.name || r.domain != p.domain {
             return Err(refuse(
                 code::NOT_FOUND,
@@ -520,6 +541,7 @@ impl Service {
             settled: r.settled_at.is_some(),
             preimage: r.preimage.filter(|_| r.settled_at.is_some()),
             pr: r.pr,
+            unchecked: !checked,
         })
     }
 
@@ -753,6 +775,7 @@ pub mod tests {
 
     fn params(name: &str, msat: u64) -> MakeInvoiceParams {
         MakeInvoiceParams {
+            zap_request: None,
             name: name.into(),
             domain: "pay.example".into(),
             amount_msat: msat,
@@ -765,6 +788,39 @@ pub mod tests {
         let url = serve(fake.clone()).await;
         let dir = tempfile::tempdir().unwrap();
         (Service::new(test_config(&url, kind, dir.path())), fake, dir)
+    }
+
+    #[tokio::test]
+    async fn a_zap_request_is_what_the_invoice_commits_to() {
+        for kind in [Kind::Lnd, Kind::Cln, Kind::Phoenixd, Kind::Lnbits] {
+            let (svc, _fake, _dir) = rig(kind).await;
+            let gw = caller(&gateway_keys());
+            assert!(svc.list_addresses(&gw).unwrap().zaps);
+            let r = crate::zap::tests::recipient();
+            let json = crate::zap::tests::request(&Keys::generate(), vec![vec!["p", &r], vec!["amount", "21000"]]);
+            let mut p = params("alice", 21_000);
+            p.zap_request = Some(json.clone());
+            let made = svc.make_invoice(&gw, p).await.unwrap();
+            let want = Expect {
+                amount_msat: 21_000,
+                description_hash: lnurl::description_hash(&json),
+                network: Some(Network::Regtest),
+                payee: None,
+                now: crate::unix_now(),
+                min_expiry: Duration::from_secs(60),
+            };
+            assert_eq!(
+                bolt11::check(&made.pr, &want).unwrap().payment_hash,
+                made.payment_hash,
+                "{kind:?}"
+            );
+            // A request that does not hold up makes no invoice.
+            let mut p = params("alice", 22_000);
+            p.zap_request = Some(json);
+            let e = svc.make_invoice(&gw, p).await.unwrap_err();
+            assert_eq!(e.code, code::INVALID);
+            assert!(e.message.contains("amount differs"), "{}", e.message);
+        }
     }
 
     #[tokio::test]
@@ -837,7 +893,7 @@ pub mod tests {
 
         // Unpaid: pending, no preimage.
         let v = svc.verify_invoice(&gw, verify("alice", paid)).await.unwrap();
-        assert!(!v.settled && v.preimage.is_none() && v.pr.starts_with("lnbcrt"));
+        assert!(!v.settled && v.preimage.is_none() && v.pr.starts_with("lnbcrt") && !v.unchecked);
         let all = svc
             .list_invoices(&admin, list(Some("pending"), None, None, None))
             .await
@@ -860,11 +916,12 @@ pub mod tests {
         // Paid: the backend was asked a moment ago, so it is asked again only after the gap.
         fake.pay(paid);
         let calls = fake.calls.load(Ordering::SeqCst);
-        assert!(!svc.verify_invoice(&gw, verify("alice", paid)).await.unwrap().settled);
+        let v = svc.verify_invoice(&gw, verify("alice", paid)).await.unwrap();
+        assert!(!v.settled && v.unchecked, "not asked, and it says so");
         assert_eq!(fake.calls.load(Ordering::SeqCst), calls, "not asked again so soon");
         NOW.fetch_add(CHECK_GAP_SECS, Ordering::SeqCst);
         let v = svc.verify_invoice(&gw, verify("alice", paid)).await.unwrap();
-        assert!(v.settled && v.preimage.is_some());
+        assert!(v.settled && v.preimage.is_some() && !v.unchecked);
         // Settled is final: the backend is not asked any more.
         let calls = fake.calls.load(Ordering::SeqCst);
         NOW.fetch_add(CHECK_GAP_SECS, Ordering::SeqCst);
@@ -1082,14 +1139,13 @@ pub mod tests {
         assert_eq!(fake.calls.load(Ordering::SeqCst) - calls, LOOKUPS_PER_MINUTE);
         let settled = l.invoices.iter().filter(|i| i.state == "settled").count();
         assert_eq!(settled, LOOKUPS_PER_MINUTE as usize);
-        // Past the budget, an invoice is answered as recorded.
+        // Past the budget, an invoice is answered as recorded, and marked unchecked.
         let rest = l.invoices.iter().find(|i| i.state == "pending").unwrap();
-        assert!(
-            !svc.verify_invoice(&gw, verify("alice", &rest.payment_hash))
-                .await
-                .unwrap()
-                .settled
-        );
+        let v = svc
+            .verify_invoice(&gw, verify("alice", &rest.payment_hash))
+            .await
+            .unwrap();
+        assert!(!v.settled && v.unchecked);
     }
 
     #[tokio::test]

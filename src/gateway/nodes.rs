@@ -27,6 +27,7 @@ use crate::gateway::config::NodeConfig;
 use crate::gateway::network::{Conn, Network as Net, GATEWAY_LANE};
 use crate::lnurl;
 use crate::proto::{self, code, AddressInfo, AddressList, MadeInvoice, Verified};
+use crate::zap::ZapRequest;
 
 /// A refused or failed request, as the public HTTP side reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +253,11 @@ impl NodeLink {
         read(&self.cache).as_ref().is_some_and(|s| s.list.verifies)
     }
 
+    /// Whether the node binds invoices to zap requests.
+    pub fn zaps(&self) -> bool {
+        read(&self.cache).as_ref().is_some_and(|s| s.list.zaps)
+    }
+
     pub fn addresses(&self) -> Vec<AddressInfo> {
         read(&self.cache)
             .as_ref()
@@ -335,6 +341,8 @@ pub struct Issued {
     pub payment_hash: String,
     /// Whether its node answers LUD-21 verification.
     pub verifies: bool,
+    /// When it stops being payable, in seconds since the Unix epoch.
+    pub expires_at: u64,
 }
 
 pub struct Directory {
@@ -414,6 +422,12 @@ impl Directory {
             .find_map(|(i, n)| n.lookup(name, domain).map(|(a, net)| (i, a, net)))
     }
 
+    /// Which node serves `name@domain`, as far as the cache knows: zap
+    /// checks are counted per node.
+    pub fn node_of(&self, name: &str, domain: &str) -> Option<usize> {
+        self.find_cached(name, domain).map(|(i, _, _)| i)
+    }
+
     /// The address `name@domain`, refreshing (rate-limited) on a miss.
     pub async fn find(&self, name: &str, domain: &str) -> Result<(usize, AddressInfo, Option<Network>), Fail> {
         if let Some(hit) = self.find_cached(name, domain) {
@@ -429,11 +443,11 @@ impl Directory {
         self.find_cached(name, domain).ok_or(unknown)
     }
 
-    /// The LUD-06 parameters of `name@domain`.
-    pub async fn pay_params(&self, name: &str, domain: &str) -> Result<AddressInfo, Fail> {
-        let (_, a, _) = self.find(name, domain).await?;
+    /// The LUD-06 parameters of `name@domain`, and whether its node takes zaps.
+    pub async fn pay_params(&self, name: &str, domain: &str) -> Result<(AddressInfo, bool), Fail> {
+        let (i, a, _) = self.find(name, domain).await?;
         self.metrics.metadata.fetch_add(1, Ordering::Relaxed);
-        Ok(a)
+        Ok((a, self.nodes[i].zaps()))
     }
 
     /// An invoice for `amount_msat` to `name@domain`, checked before it is returned.
@@ -443,8 +457,9 @@ impl Directory {
         domain: &str,
         amount_msat: u64,
         comment: Option<String>,
+        zap: Option<&ZapRequest>,
     ) -> Result<Issued, Fail> {
-        let outcome = self.invoice_inner(name, domain, amount_msat, comment).await;
+        let outcome = self.invoice_inner(name, domain, amount_msat, comment, zap).await;
         match &outcome {
             Ok(_) => {
                 self.metrics.invoices.fetch_add(1, Ordering::Relaxed);
@@ -460,6 +475,7 @@ impl Directory {
         domain: &str,
         amount_msat: u64,
         comment: Option<String>,
+        zap: Option<&ZapRequest>,
     ) -> Result<Issued, Fail> {
         let started = Instant::now();
         let (i, addr, network) = self.find(name, domain).await?;
@@ -478,11 +494,15 @@ impl Directory {
             }
         }
         let node = &self.nodes[i];
+        if zap.is_some() && !node.zaps() {
+            return Err(Fail::Invalid("this address takes no zaps".into()));
+        }
         let args = json!(proto::MakeInvoiceParams {
             name: name.into(),
             domain: domain.into(),
             amount_msat,
-            comment
+            comment,
+            zap_request: zap.map(|z| z.json.clone()),
         });
         let mut made: Result<MadeInvoice, CallError> = node.call(proto::MAKE_INVOICE, args.clone()).await;
         if made == Err(CallError::Timeout) && started.elapsed() < self.timeout / 2 {
@@ -498,15 +518,19 @@ impl Directory {
             },
             _ => Fail::Unavailable,
         })?;
-        let mut description = addr.description.clone();
-        let mut checked = self.check(node, &made.pr, name, domain, &description, amount_msat, network);
-        if checked.is_err() {
+        let metadata = |description: &str| lnurl::metadata(name, domain, description);
+        let mut checked = match zap {
+            // A zap invoice commits to the request exactly as the wallet sent it.
+            Some(z) => self.check(node, &made.pr, &z.json, amount_msat, network),
+            None => self.check(node, &made.pr, &metadata(&addr.description), amount_msat, network),
+        };
+        if checked.is_err() && zap.is_none() {
             // The description may have just changed on the node: refresh once and recheck.
             let _ = node.refresh().await;
-            description = node
+            let description = node
                 .lookup(name, domain)
-                .map_or(description, |(fresh, _)| fresh.description);
-            checked = self.check(node, &made.pr, name, domain, &description, amount_msat, network);
+                .map_or(addr.description.clone(), |(fresh, _)| fresh.description);
+            checked = self.check(node, &made.pr, &metadata(&description), amount_msat, network);
         }
         let checked = checked.map_err(|e| {
             tracing::error!(%name, %domain, error = %e, "refused an invoice from the node");
@@ -518,6 +542,7 @@ impl Directory {
             // The hash of the invoice checked here, not the one the node named.
             payment_hash: checked.payment_hash,
             verifies: node.verifies(),
+            expires_at: checked.expires_at,
         })
     }
 
@@ -548,20 +573,19 @@ impl Directory {
         checked_verification(v, payment_hash)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Check `pr` against what it must commit to: `described`, the metadata
+    /// or a zap request, whose SHA-256 is the description hash.
     fn check(
         &self,
         node: &NodeLink,
         pr: &str,
-        name: &str,
-        domain: &str,
-        description: &str,
+        described: &str,
         amount_msat: u64,
         network: Option<Network>,
     ) -> Result<bolt11::Checked, String> {
         let want = Expect {
             amount_msat,
-            description_hash: lnurl::description_hash(&lnurl::metadata(name, domain, description)),
+            description_hash: lnurl::description_hash(described),
             network,
             payee: node.cfg.payee.as_deref(),
             now: crate::unix_now(),
@@ -674,6 +698,7 @@ mod tests {
             settled,
             preimage,
             pr: pr.clone(),
+            unchecked: false,
         };
         let good = Some(hex::encode(preimage));
         assert_eq!(
@@ -708,13 +733,35 @@ mod tests {
     async fn an_older_node_gets_no_verify_url_and_no_verification() {
         let s = crate::gateway::tests::stack().await;
         let dir = &s.gw().dir;
-        let issued = dir.invoice("alice", "pay.example", 1_000, None).await.unwrap();
+        let issued = dir.invoice("alice", "pay.example", 1_000, None, None).await.unwrap();
         assert!(issued.verifies);
         write(&dir.nodes[0].cache).as_mut().unwrap().list.verifies = false;
-        assert!(!dir.invoice("alice", "pay.example", 1_000, None).await.unwrap().verifies);
+        assert!(
+            !dir.invoice("alice", "pay.example", 1_000, None, None)
+                .await
+                .unwrap()
+                .verifies
+        );
         assert_eq!(
             dir.verify("alice", "pay.example", &issued.payment_hash).await,
             Err(Fail::NoInvoice)
+        );
+        s.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_node_gets_no_zaps() {
+        let s = crate::gateway::tests::stack_with(crate::node::backend::Kind::Lnd, |c| c.zaps = true).await;
+        let dir = &s.gw().dir;
+        assert!(dir.pay_params("alice", "pay.example").await.unwrap().1);
+        write(&dir.nodes[0].cache).as_mut().unwrap().list.zaps = false;
+        let (_, params) = s.get("/.well-known/lnurlp/alice").await;
+        assert!(params.get("allowsNostr").is_none(), "{params}");
+        let json = crate::gateway::zaps::tests::zap_request(&["wss://relay.example"], "1000");
+        let zap = crate::zap::check_request(&json, 1000).unwrap();
+        assert_eq!(
+            dir.invoice("alice", "pay.example", 1000, None, Some(&zap)).await.err(),
+            Some(Fail::Invalid("this address takes no zaps".into()))
         );
         s.stop().await;
     }

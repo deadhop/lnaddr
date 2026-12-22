@@ -12,3 +12,4 @@ pub mod server;
 pub mod supervise;
 #[cfg(test)]
 mod tests;
+pub mod zaps;

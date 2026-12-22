@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::gateway::admin::{self, Admin};
-use crate::gateway::config::{self, Config, Listen, ADMIN_KEY_FILE, KEY_FILE, TOKEN_FILE};
+use crate::gateway::config::{self, Config, Listen, ADMIN_KEY_FILE, KEY_FILE, TOKEN_FILE, ZAP_KEY_FILE};
 use crate::gateway::http::{self, Public};
 use crate::gateway::invoices;
 use crate::gateway::network::{Network, ADMIN_LANE, GATEWAY_LANE};
@@ -20,6 +20,7 @@ use crate::gateway::nodes::{Directory, NodeLink};
 use crate::gateway::server;
 use crate::gateway::supervise::{close, connect, dead, fall_back, or_log, relay_setup, supervise, Ident, Supervised};
 use crate::gateway::supervise::{DEAD_AT_START, RELAY_CHECK, RELAY_HEALTH_EVERY};
+use crate::gateway::zaps::Zapper;
 use crate::proto::{self, ConfigView, InvoiceList, InvoiceView, Status};
 
 pub struct Gateway {
@@ -30,6 +31,8 @@ pub struct Gateway {
     pub admin: Option<Listen>,
     /// The key the network console signs in to (`admin.key`), when `admins` are set.
     pub console: Option<Keys>,
+    /// Zap receipts, with `zaps` on.
+    pub zapper: Option<Arc<Zapper>>,
     admin_state: Option<Arc<Admin>>,
     stop: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
@@ -135,7 +138,16 @@ pub async fn start(cfg: Config) -> Result<Gateway, String> {
             }
         }
     }));
-    let app = http::router(Arc::new(Public::new(cfg.clone(), dir.clone())));
+    let zapper = if cfg.zaps {
+        let keys = crate::files::load_or_create_keys(&cfg.data_dir.join(ZAP_KEY_FILE))?;
+        let z = Arc::new(Zapper::new(keys, dir.clone(), net.clone()));
+        tasks.push(tokio::spawn(z.clone().run(stop.clone())));
+        tracing::info!(nostr_pubkey = %z.pubkey(), "zaps on: receipts are signed with zap.key");
+        Some(z)
+    } else {
+        None
+    };
+    let app = http::router(Arc::new(Public::new(cfg.clone(), dir.clone(), zapper.clone())));
     tasks.push(tokio::spawn(server::serve(
         public_bound,
         app,
@@ -193,6 +205,7 @@ pub async fn start(cfg: Config) -> Result<Gateway, String> {
         public,
         admin,
         console,
+        zapper,
         admin_state,
         stop,
         tasks,
@@ -482,7 +495,7 @@ async fn test_command(cfg: &Config, args: &[String], out: &mut dyn Write) -> Res
     );
     let started = Instant::now();
     let outcome = async {
-        let a = dir.pay_params(&name, &domain).await.map_err(|f| f.reason())?;
+        let (a, _) = dir.pay_params(&name, &domain).await.map_err(|f| f.reason())?;
         let _ = writeln!(out, "{name}@{domain}");
         let _ = writeln!(
             out,
@@ -498,7 +511,7 @@ async fn test_command(cfg: &Config, args: &[String], out: &mut dyn Write) -> Res
         );
         let lookup = started.elapsed().as_millis();
         let pr = dir
-            .invoice(&name, &domain, amount * 1000, None)
+            .invoice(&name, &domain, amount * 1000, None, None)
             .await
             .map_err(|f| f.reason())?
             .pr;

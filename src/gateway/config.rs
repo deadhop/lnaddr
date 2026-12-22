@@ -21,6 +21,8 @@ pub const BUILTIN: Option<&str> = option_env!("LNADDR_GATEWAY_BUILTIN");
 pub const KEY_FILE: &str = "gateway.key";
 pub const ADMIN_KEY_FILE: &str = "admin.key";
 pub const TOKEN_FILE: &str = "admin.token";
+/// The key that signs zap receipts (NIP-57 `nostrPubkey`), made when zaps are on.
+pub const ZAP_KEY_FILE: &str = "zap.key";
 /// Strict-Transport-Security for domains served over https: six months, no
 /// `includeSubDomains` or `preload`, since the gateway cannot know what else
 /// runs under the parent domain.
@@ -145,6 +147,8 @@ pub struct Layer {
     pub scheme: Option<String>,
     /// Send Strict-Transport-Security on https domains (off unless turned on).
     pub hsts: Option<bool>,
+    /// Nostr zaps (NIP-57): sign and publish zap receipts (off unless turned on).
+    pub zaps: Option<bool>,
     pub trusted_proxies: Option<Vec<String>>,
     pub relays: Option<Vec<String>>,
     pub socks5: Option<String>,
@@ -185,6 +189,9 @@ pub struct Config {
     /// Strict-Transport-Security on https domains. Off by default: most
     /// deployments set security headers in their reverse proxy.
     pub hsts: bool,
+    /// Nostr zaps (NIP-57). Off by default: receipts go to relays the payer's
+    /// wallet names, which the operator chooses to allow.
+    pub zaps: bool,
     pub trusted_proxies: Vec<Net>,
     /// The proxy for relay connections, as a url.
     pub socks5: Option<String>,
@@ -228,6 +235,7 @@ fn merge(a: &mut Layer, b: Layer) {
         domains,
         scheme,
         hsts,
+        zaps,
         trusted_proxies,
         relays,
         socks5,
@@ -303,6 +311,7 @@ fn env_layer(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Layer, String> {
         domains: get("DOMAINS").or(get("DOMAIN")).map(|v| settings::list(&v)),
         scheme: get("SCHEME"),
         hsts: flag("HSTS")?,
+        zaps: flag("ZAPS")?,
         trusted_proxies: get("TRUSTED_PROXIES").map(|v| settings::list(&v)),
         relays: get("RELAYS").map(|v| settings::list(&v)),
         socks5: get("SOCKS5"),
@@ -456,6 +465,7 @@ pub fn load(builtin: Option<&str>, lookup: &dyn Fn(&str) -> Option<String>) -> R
         domains,
         scheme_override,
         hsts: l.hsts.unwrap_or(false),
+        zaps: l.zaps.unwrap_or(false),
         trusted_proxies,
         socks5,
         proxy_locked: l.proxy_locked.unwrap_or(false),
@@ -502,6 +512,7 @@ pub mod tests {
         assert_eq!(c.origin("pay.example"), "https://pay.example");
         assert_eq!(c.origin("abc.onion"), "http://abc.onion");
         assert!(!c.hsts, "off unless turned on");
+        assert!(!c.zaps, "zaps are off unless turned on");
         assert_eq!(c.hsts_header("pay.example"), None);
         assert!(c.data_dir.ends_with("lnaddr-gateway-data"));
         assert_eq!(
@@ -612,6 +623,21 @@ names = ["*"]
     }
 
     #[test]
+    fn zaps_are_opt_in() {
+        let mut pairs = minimal();
+        pairs.push(("LNADDR_GATEWAY_ZAPS", "on".into()));
+        assert!(load_pairs(None, &pairs).unwrap().zaps);
+        let file = format!(
+            "domains = [\"x.io\"]\nzaps = true\n[[nodes]]\npubkey = \"{}\"\n",
+            node_hex()
+        );
+        assert!(load_pairs(Some(&file), &[]).unwrap().zaps);
+        let mut pairs = vec![("LNADDR_GATEWAY_ZAPS", "off".to_string())];
+        pairs.extend(minimal());
+        assert!(!load_pairs(Some(&file), &pairs).unwrap().zaps, "the environment wins");
+    }
+
+    #[test]
     fn builtin_values_can_be_the_only_source() {
         let builtin = format!("domains = [\"only.example\"]\nnodes = [{{ pubkey = \"{}\" }}]\nsources = {{ file = false, env = false }}\n", node_hex());
         let pairs = [
@@ -660,6 +686,7 @@ names = ["*"]
             ("LNADDR_GATEWAY_REMOTE", "maybe", "not on or off"),
             ("LNADDR_GATEWAY_PROXY_LOCKED", "maybe", "not on or off"),
             ("LNADDR_GATEWAY_HSTS", "maybe", "not on or off"),
+            ("LNADDR_GATEWAY_ZAPS", "maybe", "not on or off"),
             ("LNADDR_GATEWAY_CONFIG", "/does/not/exist", "/does/not/exist"),
         ];
         for (k, v, want) in cases {

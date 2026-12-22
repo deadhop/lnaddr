@@ -56,6 +56,10 @@ pub struct AddressList {
     /// Whether the node answers `verify_invoice` (older nodes do not).
     #[serde(default)]
     pub verifies: bool,
+    /// Whether the node binds invoices to zap requests (`zap_request` in
+    /// `make_invoice`); older nodes refuse that field.
+    #[serde(default)]
+    pub zaps: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -66,6 +70,10 @@ pub struct MakeInvoiceParams {
     pub amount_msat: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// A NIP-57 zap request (kind 9734) as the wallet sent it: the invoice's
+    /// description hash is then its SHA-256 instead of the metadata's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zap_request: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -244,6 +252,11 @@ pub struct Verified {
     /// Only once settled.
     pub preimage: Option<String>,
     pub pr: String,
+    /// The node did not ask its backend this time (it did a moment ago, or
+    /// its lookups a minute are spent), so `settled: false` may be out of
+    /// date. Older nodes leave it out: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
 }
 
 /// Whether `s` is a payment hash: 64 lower-case hex digits.
@@ -286,7 +299,7 @@ mod tests {
             "addresses": [], "payee": null, "network": "regtest"
         }))
         .unwrap();
-        assert!(!old.verifies);
+        assert!(!old.verifies && !old.zaps);
     }
 
     #[test]
